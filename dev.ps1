@@ -52,6 +52,7 @@ function Read-DotEnvValue($Path, $Name) {
 
 $DotEnvHost = Read-DotEnvValue $EnvFile 'HOST'
 $DotEnvPort = Read-DotEnvValue $EnvFile 'PORT'
+$DotEnvFrontendPort = Read-DotEnvValue $EnvFile 'FRONTEND_PORT'
 $BindAddress = if ($env:HOST) { $env:HOST } elseif ($DotEnvHost) { $DotEnvHost } else { '0.0.0.0' }
 $DisplayHost = if ($BindAddress -in @('0.0.0.0', '::')) { 'localhost' } else { $BindAddress }
 
@@ -62,7 +63,12 @@ if ($BackendPort -le 0) {
     elseif ($DotEnvPort)   { $BackendPort = [int]$DotEnvPort }
     else                   { $BackendPort = 3018 }
 }
-if ($FrontendPort -le 0) { $FrontendPort = if ($env:FRONTEND_PORT) { [int]$env:FRONTEND_PORT } else { 3011 } }
+# Port precedence: CLI arg > FRONTEND_PORT env > .env FRONTEND_PORT > default
+if ($FrontendPort -le 0) {
+    if ($env:FRONTEND_PORT)    { $FrontendPort = [int]$env:FRONTEND_PORT }
+    elseif ($DotEnvFrontendPort) { $FrontendPort = [int]$DotEnvFrontendPort }
+    else                         { $FrontendPort = 3011 }
+}
 
 # 单实例守卫: 重复运行 dev.ps1 会各自拉起一套后端, 每个实例常驻 1GB+;
 # 靠端口检测杀不干净 (--reload 的父进程持有 socket 并会重生子进程), 因此改为

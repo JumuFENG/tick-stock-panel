@@ -4,7 +4,7 @@
 # 用法:
 #   ./dev.sh                          # 默认 backend:3018  frontend:3011
 #   BACKEND_PORT=8000 ./dev.sh        # 改后端端口
-#   FRONTEND_PORT=5173 ./dev.sh       # 改前端端口
+#   FRONTEND_PORT=5173 ./dev.sh       # 改前端端口（也可写进 .env）
 #
 # Ctrl-C 同时关闭两端。
 
@@ -38,10 +38,11 @@ read_dotenv_value() {
 
 ENV_HOST="$(read_dotenv_value HOST)"
 ENV_PORT="$(read_dotenv_value PORT)"
+ENV_FRONTEND_PORT="$(read_dotenv_value FRONTEND_PORT)"
 BACKEND_HOST="${HOST:-${ENV_HOST:-0.0.0.0}}"
 # Keep BACKEND_PORT as a backwards-compatible explicit override.
 BACKEND_PORT="${BACKEND_PORT:-${PORT:-${ENV_PORT:-3018}}}"
-FRONTEND_PORT="${FRONTEND_PORT:-3011}"
+FRONTEND_PORT="${FRONTEND_PORT:-${ENV_FRONTEND_PORT:-3011}}"
 UVICORN_ENV_ARGS=()
 if [[ -f "$ROOT/.env" ]]; then
   UVICORN_ENV_ARGS=(--env-file "$ROOT/.env")
