@@ -6,7 +6,7 @@ import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client
 import { initializeFrontendExtensions } from './extensions/bootstrap'
 import { installTspExtBridge, loadRuntimePageExtensions } from './extensions/runtime'
 import { stockPreviewUi } from './lib/stockPreviewStore'
-import { api, ApiError } from './lib/api'
+import { api, ApiError, isAuthRedirectError } from './lib/api'
 import { retryDelay } from './lib/refreshPolicy'
 import { QK } from './lib/queryKeys'
 import { cn } from './lib/cn'
@@ -29,33 +29,12 @@ import '@fontsource/jetbrains-mono/600.css'
 import '@fontsource/jetbrains-mono/700.css'
 import './index.css'
 
-// 全局认证拦截: 任何 query/mutation 收到 401 (未登录/会话过期) → 跳登录页。
-// api.ts 的 request() 已对 401 静默 (不弹 toast), 这里统一负责跳转。
-// 排除 /login 自身的请求, 避免登录页请求失败又跳登录形成死循环。
-// 仅识别真实 401/未初始化认证错误, 避免错误信息里包含股票代码 (如 600401.SH) 触发误登出。
-const _isAuthRedirectError = (err: unknown): boolean => {
-  if (err instanceof ApiError) {
-    if (err.status === 401) return true
-    if (err.status === 403 && (err.message.includes('尚未初始化访问密码') || err.message.includes('NOT_INITIALIZED'))) {
-      return true
-    }
-    return false
-  }
-  if (!(err instanceof Error)) return false
-  const msg = err.message || ''
-  return (
-    msg.includes('未登录')
-    || msg.includes('会话已过期')
-    || msg.includes('尚未初始化访问密码')
-    || msg.includes('NOT_INITIALIZED')
-  )
-}
-
 const _redirectToLogin = (() => {
   let redirecting = false
   return (err: unknown) => {
     if (redirecting) return
-    if (!_isAuthRedirectError(err)) return
+    // 按状态码判断: 扩展的 503「未登录」类业务错误不能当作会话过期
+    if (!isAuthRedirectError(err)) return
     // 已在登录页则不跳(避免死循环)
     if (window.location.pathname === '/login') return
     redirecting = true

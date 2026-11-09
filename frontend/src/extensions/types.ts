@@ -1,6 +1,6 @@
 import type { ComponentType, ReactNode } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import type { PluginDataSourceItem } from '@/lib/api'
+import type { PluginDataSourceItem, WatchlistImportCandidate } from '@/lib/api'
 import type { BrandIconProps } from '@/components/BrandIcons'
 import type { NavItem } from '@/lib/listNav'
 
@@ -46,6 +46,11 @@ export interface FrontendSlotContextMap {
   /** 异动监控 → 竞价异动页扩展区 (盘前风向标下方) */
   'abnormal.auction.extra': {
     onOpenStock: (symbol: string, name?: string, navList?: NavItem[]) => void
+  }
+  /** 自选「批量导入」对话框 — 扩展注册额外导入来源 */
+  'watchlist.import.source': {
+    /** 把候选并入父对话框的同一候选列表（不另开弹窗）。 */
+    addCandidates: (candidates: WatchlistImportCandidate[]) => void
   }
 }
 

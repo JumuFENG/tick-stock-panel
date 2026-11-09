@@ -41,6 +41,19 @@ export interface WatchlistPrepareResult {
 }
 
 /**
+ * 是否应跳转登录页。
+ *
+ * 只看 HTTP 状态，不匹配文案：扩展会把 pyphon 的「未登录」等业务错误原样带回，
+ * 按文案匹配会把 503 误判成面板会话过期。403 仅初始化未完成时跳转。
+ */
+export function isAuthRedirectError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false
+  if (err.status === 401) return true
+  return err.status === 403
+    && (err.message.includes('NOT_INITIALIZED') || err.message.includes('尚未初始化访问密码'))
+}
+
+/**
  * 把浏览器 fetch 抛出的裸网络错误文案翻译成可操作的提示。
  * 各浏览器文案不同: Chrome "Failed to fetch" / Safari "network error" / "Load failed"。
  * 典型根因: 后端等 AI 首包期间流式连接被代理/网关按空闲超时切断, 或 AI 服务繁忙。
@@ -411,6 +424,14 @@ export interface WatchlistImportCandidate {
   name: string | null
   matched: boolean
   already_in_watchlist: boolean
+  /** 实盘来源：该候选要并入的分组名（同名分组不存在时导入时创建）。 */
+  group_names?: string[]
+  /** 实盘来源：候选所属账户（normal/credit），用于账户过滤。 */
+  accounts?: string[]
+  /** 实盘来源：基金/ETF，用于「导入基金/ETF」开关过滤。 */
+  is_fund?: boolean
+  /** 不可导入原因；缺省按「未匹配」展示。 */
+  reason?: string | null
 }
 
 export interface WatchlistImportResult {

@@ -25,7 +25,7 @@
 - 后端源码扩展注册：`backend/app/custom/<module>.py`，支持 FastAPI 路由、启动钩子、通知格式化器和扩展数据采集器（`ExtCollector`）。
 - 核心 AI 工具调用（已实现）：`app.services.ai_provider.generate_ai_text_with_tools` 接收调用方的工具 schema 与异步执行回调，统一支持 OpenAI Chat Completions / Responses 与 Codex CLI 结构化输出。策略迭代与可选 AI 助手共用核心适配；核心不依赖 `app.custom.assistant`，其他扩展可传入自己的工具，无需注册进助手目录。接入示例见下文「复用核心 AI 工具调用」。
 - 外部后端扩展包及配套页面安装：`data/extensions/<id>/versions/<version>/`，复用现有注册契约，静态预览、重启生效、失败保留旧版本。入口为「设置 → 导入与备份」，见 [统一导入与外部后端扩展包](extension-packages.md)。
-- 当前前端插槽（9 个，context 契约见下文 §3.2；源码扩展与运行时 Page Pack 均可挂载）：`layout.navigation.extra`、`layout.header.quick`、`settings.system.section`、`settings.data-sources.toolbar`、`settings.data-sources.detail-actions`、`stock-preview.tabs`、`stock-preview.footer`、`watchlist.toolbar`、`abnormal.auction.extra`。
+- 当前前端插槽（10 个，context 契约见下文 §3.2；源码扩展与运行时 Page Pack 均可挂载）：`layout.navigation.extra`、`layout.header.quick`、`settings.system.section`、`settings.data-sources.toolbar`、`settings.data-sources.detail-actions`、`stock-preview.tabs`、`stock-preview.footer`、`watchlist.toolbar`、`abnormal.auction.extra`、`watchlist.import.source`。
 - 当前后端继承点：`NotificationFormatter`、`ExtCollector`（经 `registrar.register_ext_collector(collector_id, collector)` 注册，通过 `ExtCollectorContext.market` 只读行情门面与 `ExtCollectorContext.params` 接收 `PullConfig.collector_params`，支持 `params_schema` / `default_fields` 在「新建扩展数据 → 扩展采集器」界面零代码派生多张表，复用 `ext_data` 存储、查询与 `PullScheduler` 固定时刻/间隔制交易日调度；示例见 `backend/app/custom/auction_scan`）。
 - 个股详情公共入口（已实现）：源码扩展通过 `@/extensions/stockPreview` 的 `openStockPreview` / `closeStockPreview` 调用；运行时页面通过 `ctx.ui` 调用相同能力。复用原弹窗、查询和列表切股，不要求每个扩展自行挂载图表。
 - 自定义仓位策略（`PositionSizingPolicy`，已实现）：`data/user_data/position_policies/*.py`，在「设置 → 定义目录 → 仓位策略」创建（表单 META + 只写一个 `def compute(ctx)` 函数，模板起步）。契约见 `app/backtest/position_sizing.py`：ctx 只含当日及以前信息（候选评分/近 60 日收益/已平仓快照/组合状态/参数），输出 weights + budget_scale，引擎侧单仓上限/现金/敞口钳制不变。保存/备份导入均过「AST 安全校验 → 结构解析 → 合成冒烟」三关；回测在「买入权重 → 自定义策略」选用，引用失效 400 拒绝、运行期异常当日回退等权并计入统计。
@@ -138,6 +138,7 @@ stock-preview.tabs
 stock-preview.footer
 watchlist.toolbar
 abnormal.auction.extra
+watchlist.import.source
 ```
 
 各插槽 context 契约（均要求 `apiVersion: 1`，定义见 `frontend/src/extensions/types.ts` 的 `FrontendSlotContextMap`）：
@@ -150,6 +151,7 @@ abnormal.auction.extra
 - `settings.system.section`：无 context，「设置 → 系统」界面设置区尾部追加系统级设置行；样式应与核心设置行同款。
 - `settings.data-sources.toolbar`：`{ refresh, selectSource }`，数据源页头部工具栏右侧；`refresh` 刷新数据源清单，`selectSource(name)` 选中数据源并打开其详情。适合「安装 / 管理外部数据源包」类入口，完整契约见 [外部数据源插件安装](external-data-source-packages.md)。
 - `settings.data-sources.detail-actions`：`{ plugin, refresh }`，数据源插件详情页头部与主体配置区之间；`plugin` 为当前插件信息，`refresh` 在扩展修改后刷新。完整契约见 [外部数据源插件安装](external-data-source-packages.md)。
+- `watchlist.import.source`：`{ addCandidates(candidates) }`，自选「批量导入」对话框的导入来源区；扩展自行渲染入口，点击后把候选并入**同一个**候选列表（`WatchlistImportCandidate[]`，可带 `group_names`/`accounts`/`is_fund`/`reason`），不要另开弹窗。带 `group_names` 的候选在确认导入时并入对应分组，分组不存在则自动创建。适合从券商持仓等外部来源导入。候选列表由 `WatchlistCandidateList`（账户/基金过滤、全选、跳过展示）+ `WatchlistGroupPicker`（已有分组 + 虚拟来源分组）+ `useImportCandidates` 提供，页面级同步入口也可只复用这套组件，自行维护账户/基金/选择/分组状态，不复用整个批量导入对话框。
 
 新增插槽前必须有真实用例，并同时定义 context 类型、异常隔离和测试；不能只在类型表中预留名字。
 
