@@ -1509,10 +1509,10 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
   const [expanded, setExpanded] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<PaperCompareRow | null>(null)
   const qc = useQueryClient()
-  // 表头排序: 默认累计收益降序; 同列再点翻转方向, 换列时数值列默认降序、账户名默认升序
+  // 表头排序: 默认累计收益降序; 同列再点翻转方向, 换列时统一默认降序
   const [sort, setSort] = useState<{ key: CmpSortKey; desc: boolean }>({ key: 'pnl_pct', desc: true })
   const onSortCmp = (k: CmpSortKey) =>
-    setSort(s => (s.key === k ? { key: k, desc: !s.desc } : { key: k, desc: k !== 'name' }))
+    setSort(s => (s.key === k ? { key: k, desc: !s.desc } : { key: k, desc: true }))
   // 行内冻结/解冻 (与展开面板同一入口, 免展开直接切)
   const freezeM = useMutation({
     mutationFn: (args: { acc: string; frozen: boolean }) => api.paperFreeze(args.frozen, args.acc),

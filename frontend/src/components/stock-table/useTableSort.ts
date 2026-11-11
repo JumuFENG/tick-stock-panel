@@ -1,5 +1,5 @@
 /**
- * 表格排序 hook（三态：无 → 升序 → 降序 → 无）。
+ * 表格排序 hook（三态：无 → 降序 → 升序 → 无）。
  *
  * 从自选页提炼，自选/策略列表共享。调用方提供 getSortValue 决定每列的排序标量。
  */
@@ -15,10 +15,10 @@ export interface SortState {
 export function useTableSort<T>(getSortValue: (r: T, col: ColumnConfig) => any = defaultGetSortValue) {
   const [sort, setSort] = useState<SortState | null>(null)
 
-  /** 点击表头：同列轮换 asc→desc→清除；不同列重置为 asc */
+  /** 点击表头：同列轮换 desc→asc→清除；不同列重置为 desc */
   const toggle = useCallback((colId: string) => {
     setSort(prev => {
-      if (!prev || prev.key !== colId) return { key: colId, dir: 'asc' }
+      if (!prev || prev.key !== colId) return { key: colId, dir: 'desc' }
       if (prev.dir === 'asc') return { key: colId, dir: 'desc' }
       return null
     })
