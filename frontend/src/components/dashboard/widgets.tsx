@@ -79,16 +79,25 @@ export function BreadthBar({ data }: { data: OverviewMarket['breadth'] }) {
 export function DistributionBars({ rows }: { rows: OverviewMarket['distribution'] }) {
   const maxCount = Math.max(...rows.map(r => r.count), 1)
   return (
-    <div className="grid h-24 grid-cols-8 items-end gap-1 pt-1">
-      {rows.map((r, i) => {
-        const positive = i >= 4
+    <div
+      className="grid h-24 items-end gap-0.5 pt-1"
+      style={{ gridTemplateColumns: `repeat(${rows.length || 1}, minmax(0, 1fr))` }}
+    >
+      {rows.map(r => {
+        // 标签只剩边界值: 涨停/跌停单独标识, 其余取数字判断正负
+        const sign = r.label === '涨停' ? 1 : r.label === '跌停' ? -1 : Number(r.label.replace(/[^0-9.-]/g, ''))
+        const tone = sign > 0
+          ? 'from-bull/45 to-bull/90'
+          : sign < 0
+            ? 'from-bear/45 to-bear/90'
+            : 'from-muted/40 to-muted/80'
         return (
           <div key={r.label} className="flex h-full min-w-0 flex-col items-center justify-end gap-0.5">
             <div className="font-mono text-[9px] text-muted">{r.count || ''}</div>
             <div
-              className={`w-2 rounded-full ${positive ? 'bg-gradient-to-t from-bull/45 to-bull/90' : 'bg-gradient-to-t from-bear/45 to-bear/90'}`}
+              className={`w-2.5 rounded-sm bg-gradient-to-t ${tone}`}
               style={{ height: `${Math.max(4, r.count / maxCount * 86)}%` }}
-              title={`${r.label}: ${r.count}只`}
+              title={`${r.range}: ${r.count}只`}
             />
             <div className="truncate text-[9px] text-muted">{r.label}</div>
           </div>

@@ -374,29 +374,64 @@ def _top_rows(rows: list[dict], key: str, descending: bool, limit: int = 8) -> l
     ]
 
 
-def _pct_band_rows(values: list[float]) -> list[dict]:
+def _pct_band_rows(
+    rows: list[dict],
+    fake_up: set[str] | None = None,
+    fake_down: set[str] | None = None,
+) -> list[dict]:
+    """涨跌分布: 2% 一档 + 平盘 + 涨停/跌停, 互斥分桶。
+
+    标签只保留档位边界: 正值档显示上限, 负值档显示下限。
+    涨停/跌停从百分比档剔除, 避免与 >8% / <-8% 重复计数;
+    fake_up/fake_down 为五档修正后的假封板标的, 与 KPI 涨停/跌停口径保持一致。
+    """
+    fake_up = fake_up or set()
+    fake_down = fake_down or set()
+
+    def is_limit_up(r: dict) -> bool:
+        return r.get("symbol") not in fake_up and (
+            bool(r.get("signal_limit_up")) or (_finite(r.get("consecutive_limit_ups")) or 0) > 0
+        )
+
+    def is_limit_down(r: dict) -> bool:
+        return r.get("symbol") not in fake_down and bool(r.get("signal_limit_down"))
+
+    values = [(_finite(r.get("change_pct")), is_limit_up(r), is_limit_down(r)) for r in rows]
     bands = [
-        ("<-5%", None, -0.05),
-        ("-5~-3%", -0.05, -0.03),
-        ("-3~-1%", -0.03, -0.01),
-        ("-1~0%", -0.01, 0),
-        ("0~1%", 0, 0.01),
-        ("1~3%", 0.01, 0.03),
-        ("3~5%", 0.03, 0.05),
-        (">5%", 0.05, None),
+        ("跌停", None, None, "limit_down", "跌停"),
+        ("<-8%", -0.08, None, "neg", "<-8%"),
+        ("-8%", -0.08, -0.06, "neg", "-8~-6%"),
+        ("-6%", -0.06, -0.04, "neg", "-6~-4%"),
+        ("-4%", -0.04, -0.02, "neg", "-4~-2%"),
+        ("-2%", -0.02, 0, "neg", "-2~0%"),
+        ("0%", None, None, "flat", "0%"),
+        ("2%", 0, 0.02, "pos", "0~2%"),
+        ("4%", 0.02, 0.04, "pos", "2~4%"),
+        ("6%", 0.04, 0.06, "pos", "4~6%"),
+        ("8%", 0.06, 0.08, "pos", "6~8%"),
+        (">8%", 0.08, None, "pos", ">8%"),
+        ("涨停", None, None, "limit_up", "涨停"),
     ]
     total = len(values) or 1
     out = []
-    for label, low, high in bands:
+    for label, low, high, kind, full_range in bands:
         count = 0
-        for v in values:
-            if low is None and v < high:
-                count += 1
-            elif high is None and v >= low:
-                count += 1
-            elif low is not None and high is not None and low <= v < high:
-                count += 1
-        out.append({"label": label, "count": count, "pct": count / total * 100})
+        for v, up, down in values:
+            if kind == "limit_up":
+                count += up
+            elif kind == "limit_down":
+                count += down
+            elif up or down:
+                continue
+            elif kind == "flat":
+                count += v == 0
+            elif v is None:
+                continue
+            elif kind == "neg":
+                count += v < low if high is None else low <= v < high
+            else:
+                count += v > low if high is None else low < v <= high
+        out.append({"label": label, "range": full_range, "count": count, "pct": count / total * 100})
     return out
 
 
@@ -500,17 +535,24 @@ def build_market_overview(
     sealed_ready = False
     fake_up = 0
     fake_down = 0
+    fake_up_symbols: set[str] = set()
+    fake_down_symbols: set[str] = set()
     if depth_service:
         up_map = depth_service.get_sealed_map(as_of, is_down=False)
         down_map = depth_service.get_sealed_map(as_of, is_down=True)
         sealed_ready = bool(up_map or down_map) and depth_service.is_sealed_ready(as_of)
         if up_map:
-            fake_up = sum(1 for v in up_map.values() if v.get("sealed") is False)
+            fake_up_symbols = {s for s, v in up_map.items() if v.get("sealed") is False}
+            fake_up = len(fake_up_symbols)
         if down_map:
-            fake_down = sum(1 for v in down_map.values() if v.get("sealed") is False)
+            fake_down_symbols = {s for s, v in down_map.items() if v.get("sealed") is False}
+            fake_down = len(fake_down_symbols)
     if sealed_ready:
         limit_up = max(0, limit_up - fake_up)
         limit_down = max(0, limit_down - fake_down)
+    else:
+        fake_up_symbols = set()
+        fake_down_symbols = set()
 
     seal_rate = limit_up / (limit_up + broken) * 100 if (limit_up + broken) > 0 else 0
 
@@ -631,7 +673,7 @@ def build_market_overview(
         "amount": {"total": total_amount, "avg": avg_amount, "prev_same_time": prev_amount},
         "boards": boards,
         "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down},
-        "distribution": _pct_band_rows(pct_values),
+        "distribution": _pct_band_rows(rows, fake_up_symbols, fake_down_symbols),
         "trend": {
             "above_ma5": above_ma5,
             "above_ma20": above_ma20,
