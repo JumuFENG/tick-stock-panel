@@ -8,6 +8,8 @@ export const DEFAULT_ROUTING: Record<ProviderField, string> = {
   full_minute_data_provider: 'tickflow',
   depth5_data_provider: 'tickflow',
   realtime_data_provider: 'tickflow',
+  // 备用源不是独立能力 (无 etf_realtime 数据集), 一键套用不应顺手打开
+  etf_realtime_provider: '',
   financial_data_provider: 'tickflow',
 }
 

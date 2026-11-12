@@ -874,19 +874,33 @@ class QuoteService:
                     provider = custom_sources.get_provider(provider_name)
                     records = provider.get_realtime()
                     partial_assets = set()
-                    fetch_symbols = getattr(provider, "get_realtime_symbols", None)
-                    if callable(fetch_symbols):
-                        received = {r.get("symbol") for r in records}
-                        for asset in ("stock", "etf"):
-                            missing = sorted(demand[asset] - received)
-                            if missing:
-                                try:
-                                    supplement = fetch_symbols(missing, asset_type=asset)
-                                    if supplement:
-                                        records = records + supplement
-                                        partial_assets.add(asset)
-                                except Exception as exc:  # noqa: BLE001 -- no cross-source fallback
-                                    logger.warning("自定义源订阅行情补拉失败，保留已有数据: %s", exc)
+                    received = {r.get("symbol") for r in records}
+                    etf_provider_name = preferences.get_etf_realtime_provider()
+                    for asset in ("stock", "etf"):
+                        missing = sorted(demand[asset] - received)
+                        if not missing:
+                            continue
+                        # 股票只走主源; ETF 先试主源, 主源给不出再走备用源
+                        # (如 fuyao 无 ETF 快照)。备用源只补这几个代码, 不拉全市场。
+                        sources = [provider]
+                        if asset == "etf" and etf_provider_name and etf_provider_name != provider_name:
+                            if custom_sources.provider_has_dataset(etf_provider_name, "realtime"):
+                                sources.append(custom_sources.get_provider(etf_provider_name))
+                            else:
+                                logger.warning("ETF 实时备用源 %s 不可用, 仅用主源补拉", etf_provider_name)
+                        for source in sources:
+                            fetch_symbols = getattr(source, "get_realtime_symbols", None)
+                            if not callable(fetch_symbols):
+                                continue
+                            try:
+                                supplement = fetch_symbols(missing, asset_type=asset)
+                            except Exception as exc:  # noqa: BLE001 -- 补拉失败不阻断本轮
+                                logger.warning("自定义源订阅行情补拉失败，保留已有数据: %s", exc)
+                                continue
+                            if supplement:
+                                records = records + supplement
+                                partial_assets.add(asset)
+                                break
                     # 指数补充: A 股快照通常不含指数。插件可选实现
                     # get_realtime_indices(symbols) 用独立端点补拉 (如 fuyao 指数快照);
                     # 未实现的源指数缓存为空, 由日K兜底接管。

@@ -200,7 +200,8 @@ def _quote_row(**overrides) -> dict:
     return row
 
 
-def test_realtime_maps_units_and_excludes_indices_and_delisted():
+def test_realtime_maps_units_and_excludes_indices_and_delisted(monkeypatch):
+    monkeypatch.setattr(pp, "_pull_etf", lambda: True)
     client = _FakeClient(
         kinds={"sh600519": "ABStock", "sh510300": "ETF", "sh000001": "Index", "sh600000": "ABStock"},
         quit_codes={"sh600000"},
@@ -223,6 +224,53 @@ def test_realtime_maps_units_and_excludes_indices_and_delisted():
     assert (stock["change_pct"], stock["turnover_rate"], stock["amplitude"]) == (0.0281, 0.0048, 0.0298)
     assert stock["timestamp"] == int(datetime(2026, 10, 30, 15, 0, tzinfo=CN_TZ).timestamp() * 1000)
     assert by_symbol["510300.SH"]["volume"] == 21_130_014
+
+
+def test_realtime_skips_etf_and_lof_when_pull_etf_disabled(monkeypatch):
+    """realtime_pull_etf 关闭(默认): ETF/LOF 不进请求, 股票照常。"""
+    monkeypatch.setattr(pp, "_pull_etf", lambda: False)
+    client = _FakeClient(
+        kinds={"sh600519": "ABStock", "sh510300": "ETF", "sh501018": "LOF"},
+        quotes={
+            "sh600519": _quote_row(),
+            "sh510300": _quote_row(price=4.065),
+            "sh501018": _quote_row(price=1.2),
+        },
+    )
+    records = _provider(client).get_realtime()
+
+    assert client.calls == [(["sh600519"], None, None)]
+    assert [r["symbol"] for r in records] == ["600519.SH"]
+
+
+def test_realtime_splits_into_batches(monkeypatch):
+    """实时快照按 100 只/批分片: 单次调用内上游分组少, 挂起风险低。"""
+    monkeypatch.setattr(pp, "_pull_etf", lambda: True)
+    codes = [f"sh{600000 + i}" for i in range(101)]
+    client = _FakeClient(
+        kinds={c: "ABStock" for c in codes},
+        quotes={c: _quote_row() for c in codes},
+    )
+    records = _provider(client).get_realtime()
+
+    assert [len(call[0]) for call in client.calls] == [100, 1]
+    assert len(records) == 101
+
+
+def test_realtime_symbols_pulls_only_demand_and_soft_fails():
+    """按需补拉: 只请求传入标的, 去重, 单位与全量快照一致; 失败返回 None。"""
+    client = _FakeClient(
+        quotes={"sh510300": _quote_row(price=4.065, volume=2_113_001_400)},
+    )
+    records = _provider(client).get_realtime_symbols(["510300.SH", "510300.SH"])
+
+    assert client.calls == [(["sh510300"], None, None)]
+    assert [r["symbol"] for r in records] == ["510300.SH"]
+    assert records[0]["volume"] == 21_130_014  # 股 → 手
+    assert _provider(client).get_realtime_symbols([]) == []
+
+    broken = _provider(_FakeClient(error=PyloneError("boom")))
+    assert broken.get_realtime_symbols(["510300.SH"]) is None
 
 
 def test_realtime_indices_passthrough_volume_and_keep_cache_on_error():

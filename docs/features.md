@@ -142,7 +142,7 @@
 | 价格涨跌监控 | 涨跌幅 / 价格突破阈值 |
 | 全市场异动 | 全市场异动(如快速拉升/跌停) |
 
-**ETF 支持**:规则可选资产类型 `股票 / ETF`。监控引擎按规则 `asset_type` 分轮评估——ETF 规则用 ETF enriched 快照评估(`engine.evaluate(..., asset_type="etf")`),策略型规则走 ETF 历史加载器(读 `kline_etf_enriched`)。盘中触发需开启 ETF 实时行情(`realtime_pull_etf`),使 ETF 报价进入 enriched 快照。
+**ETF 支持**:规则可选资产类型 `股票 / ETF`。监控引擎按规则 `asset_type` 分轮评估——ETF 规则用 ETF enriched 快照评估(`engine.evaluate(..., asset_type="etf")`),策略型规则走 ETF 历史加载器(读 `kline_etf_enriched`)。盘中触发需开启 ETF 实时行情(`realtime_pull_etf`),使 ETF 报价进入 enriched 快照。主实时源不含 ETF 快照时(如 `fuyao`),在「设置 → 数据源 → 能力路由 → ETF 实时备用源」选 `pylone`:`realtime_pull_etf` 控制 pylone 的全市场 ETF,备用源只在主源给不出 ETF 时补自选/监控里的 ETF(每轮至多 1 个请求),不拉全市场。
 
 **特性:**
 

@@ -21,6 +21,7 @@ const ALL_FIELDS: ProviderField[] = [
   'depth5_data_provider',
   'financial_data_provider',
   'full_minute_data_provider',
+  'etf_realtime_provider',
 ]
 
 const DEMO = 'demo_source'
@@ -37,6 +38,8 @@ describe('buildProviderRouting', () => {
     expect(routing.minute_data_provider).toBe(DEMO)
     expect(routing.depth5_data_provider).toBe(DEMO)
     expect(routing.full_minute_data_provider).toBe(DEMO)
+    // 备用源不是能力, 套用数据源不会顺手打开
+    expect(routing.etf_realtime_provider).toBe('')
   })
 
   it('未声明的能力回落默认源, 不残留上一个数据源', () => {
@@ -83,6 +86,8 @@ describe('buildProviderRouting', () => {
 
   it('默认路由覆盖全部字段且均为 tickflow', () => {
     expect(Object.keys(DEFAULT_ROUTING).sort()).toEqual([...ALL_FIELDS].sort())
-    expect(new Set(Object.values(DEFAULT_ROUTING))).toEqual(new Set(['tickflow']))
+    const { etf_realtime_provider, ...routing } = DEFAULT_ROUTING
+    expect(new Set(Object.values(routing))).toEqual(new Set(['tickflow']))
+    expect(etf_realtime_provider).toBe('')
   })
 })

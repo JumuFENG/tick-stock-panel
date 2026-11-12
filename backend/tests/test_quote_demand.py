@@ -16,6 +16,11 @@ def market(monkeypatch, tmp_path):
     monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "tickflow")
     monkeypatch.setattr(preferences, "get_realtime_pull_stock", lambda: True)
     monkeypatch.setattr(preferences, "get_realtime_pull_etf", lambda: False)
+    monkeypatch.setattr(preferences, "get_etf_realtime_provider", lambda: "")
+    # _fetch_full_market_quotes reads the raw preference to detect an unavailable
+    # custom source; without this the local preferences.json leaks into the test
+    # and routes to a real provider (network).
+    monkeypatch.setattr(preferences, "load", lambda: {})
     repo = SimpleNamespace(
         store=SimpleNamespace(data_dir=tmp_path),
         get_index_symbol_set=lambda: set(CORE_INDEX_SYMBOLS) | {"000985.SH", "000300.SH"},
@@ -109,6 +114,48 @@ def test_custom_targeted_quotes_follow_asset_route_without_duplicate_stock_fetch
     provider.get_realtime_symbols.assert_called_once_with(["159558.SZ"], asset_type="etf")
     assert captured[0][1]["partial_assets"] == {"etf"}
     quotes.get.assert_not_called()
+
+
+def test_etf_fallback_provider_supplies_demand_when_primary_lacks_it(market, monkeypatch):
+    """主源无 ETF 快照 (fuyao) 时, 由 etf_realtime_provider 只补自选/监控的 ETF。"""
+    service, quotes, captured = market
+    primary = SimpleNamespace(get_realtime=lambda: [{"symbol": "600519.SH", "last_price": 10}])
+    fallback = SimpleNamespace(
+        get_realtime_symbols=Mock(return_value=[{"symbol": "159558.SZ", "last_price": .827}]),
+    )
+    providers = {"fuyao": primary, "pylone": fallback}
+    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "fuyao")
+    monkeypatch.setattr(preferences, "get_etf_realtime_provider", lambda: "pylone")
+    monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", lambda *a: True)
+    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: providers[name])
+
+    service._fetch_full_market_quotes()
+
+    fallback.get_realtime_symbols.assert_called_once_with(["159558.SZ"], asset_type="etf")
+    assert {r["symbol"] for r in captured[0][0]} == {"600519.SH", "159558.SZ"}
+    assert captured[0][1]["partial_assets"] == {"etf"}
+    quotes.get.assert_not_called()
+
+
+def test_etf_fallback_skipped_when_primary_can_supply(market, monkeypatch):
+    """备用源是兜底: 主源自己能补 ETF 时不再额外请求备用源。"""
+    service, _, captured = market
+    primary = SimpleNamespace(
+        get_realtime=lambda: [{"symbol": "600519.SH", "last_price": 10}],
+        get_realtime_symbols=Mock(return_value=[{"symbol": "159558.SZ", "last_price": .827}]),
+    )
+    fallback = SimpleNamespace(get_realtime_symbols=Mock())
+    providers = {"pylone": primary, "tdxquant": fallback}
+    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "pylone")
+    monkeypatch.setattr(preferences, "get_etf_realtime_provider", lambda: "tdxquant")
+    monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", lambda *a: True)
+    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: providers[name])
+
+    service._fetch_full_market_quotes()
+
+    primary.get_realtime_symbols.assert_called_once_with(["159558.SZ"], asset_type="etf")
+    fallback.get_realtime_symbols.assert_not_called()
+    assert captured[0][1]["partial_assets"] == {"etf"}
 
 
 def test_partial_quotes_merge_both_raw_and_enriched_instead_of_replacing(market, monkeypatch):

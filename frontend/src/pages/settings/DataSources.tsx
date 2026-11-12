@@ -243,10 +243,80 @@ function CapabilityCard({ cap, pendingKey, onSelect }: {
   )
 }
 
+/** ETF 实时备用源: 不是独立能力 (没有 etf_realtime 数据集), 不进能力矩阵,
+ *  作为一张卡插在「实时行情」与「分钟K」之间。主实时源给不出 ETF 时才启用,
+ *  只补自选/监控里的 ETF。 */
+function EtfRealtimeFallback({ matrix, fallback, primary, pendingKey, onSelect }: {
+  matrix: CapabilityMatrix | undefined
+  fallback: string
+  primary: string
+  pendingKey: string | null
+  onSelect: (provider: string) => void
+}) {
+  const others = (matrix?.capabilities.find(c => c.id === 'realtime')?.candidates ?? [])
+    .filter(c => c.name !== 'tickflow' && c.name !== primary)
+  const hint = `实时行情主源无法提供 ETF 时启用: 只补自选/监控里的 ETF, 不拉全市场。${
+    primary === 'tickflow' ? ' 当前主源为 TickFlow, 该设置不生效。' : ''
+  }`
+  return (
+    <div className="rounded-lg border border-border/50 bg-elevated/20 px-3 py-2.5 flex flex-col transition-colors hover:border-border">
+      <div className="flex items-center gap-1.5">
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-accent/10">
+          <Radio className="h-3 w-3 text-accent" />
+        </span>
+        <div className="text-xs font-medium text-foreground truncate">ETF 实时备用源</div>
+      </div>
+      <div className="mt-1 text-[10px] text-muted/70 truncate" title={hint}>
+        主源无 ETF 时兜底, 只补自选/监控
+      </div>
+      <div className="mt-2 flex items-center gap-1.5 min-w-0">
+        <span className="text-[9px] font-medium uppercase tracking-wider text-muted/50 shrink-0">当前</span>
+        {fallback === '' ? (
+          <span className="text-[11px] text-muted truncate">不启用</span>
+        ) : (
+          <>
+            <span className="h-1.5 w-1.5 rounded-full bg-accent shrink-0" />
+            <span className="text-[11px] font-medium text-foreground truncate">
+              {displayOfName(matrix, fallback)}
+            </span>
+          </>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-1 mt-2 pt-2 border-t border-border/50 min-h-[26px] items-center">
+        <button
+          type="button"
+          disabled={pendingKey != null}
+          onClick={() => onSelect('')}
+          className={tagCls(fallback === '')}
+        >
+          不启用
+        </button>
+        {others.map(c => (
+          <button
+            key={c.name}
+            type="button"
+            disabled={pendingKey != null}
+            onClick={() => onSelect(c.name)}
+            className={tagCls(fallback === c.name)}
+            title={`主源无法提供 ETF 时由 ${c.display} 补拉自选/监控里的 ETF`}
+          >
+            {pendingKey === `etf_realtime_provider:${c.name}` && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+            {c.display}
+          </button>
+        ))}
+        {matrix && others.length === 0 && (
+          <span className="text-[10px] text-muted/50">暂无可用的备用源</span>
+        )}
+      </div>
+    </div>
+  )
+}
+
 /** 能力路由区 (页面主视图): 每个能力一张卡, 点候选标签即刻切换 (乐观更新) */
 function CapabilityRoutingSection() {
   const qc = useQueryClient()
   const matrix = useQuery({ queryKey: QK.capabilityMatrix, queryFn: api.capabilityMatrix })
+  const prefs = usePreferences()
   const [pendingKey, setPendingKey] = useState<string | null>(null)
 
   const invalidateRouting = () => {
@@ -310,7 +380,34 @@ function CapabilityRoutingSection() {
   })
 
   const list = matrix.data?.capabilities ?? []
-  const anyCustom = list.some(c => c.current !== c.default)
+  const anyCustom = (prefs.data?.etf_realtime_provider ?? '') !== '' || list.some(c => c.current !== c.default)
+
+  const etfFallbackMut = useMutation({
+    mutationFn: (provider: string) => api.updateDataProviders({ etf_realtime_provider: provider }),
+    onMutate: async (provider) => {
+      setPendingKey(`etf_realtime_provider:${provider}`)
+      await qc.cancelQueries({ queryKey: QK.preferences })
+      const prevPrefs = qc.getQueryData<Preferences>(QK.preferences)
+      if (prevPrefs) {
+        qc.setQueryData(QK.preferences, { ...prevPrefs, etf_realtime_provider: provider })
+      }
+      return prevPrefs
+    },
+    onSuccess: (_d, provider) => toast(
+      provider
+        ? `ETF 实时备用源已设为 ${displayOfName(matrix.data, provider)}`
+        : 'ETF 实时备用源已关闭',
+      'success',
+    ),
+    onError: (e: Error, _v, prevPrefs) => {
+      if (prevPrefs) qc.setQueryData(QK.preferences, prevPrefs)
+      toast(`ETF 实时备用源设置失败: ${e.message}`, 'error')
+    },
+    onSettled: () => {
+      setPendingKey(null)
+      invalidateRouting()
+    },
+  })
 
   return (
     <section className="rounded-card border border-border bg-surface p-5">
@@ -357,14 +454,28 @@ function CapabilityRoutingSection() {
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-          {list.map(cap => (
-            <CapabilityCard
-              key={cap.id}
-              cap={cap}
-              pendingKey={pendingKey}
-              onSelect={(field, provider) => routeMut.mutate({ field, provider })}
-            />
-          ))}
+          {list.flatMap(cap => {
+            const card = (
+              <CapabilityCard
+                key={cap.id}
+                cap={cap}
+                pendingKey={pendingKey}
+                onSelect={(field, provider) => routeMut.mutate({ field, provider })}
+              />
+            )
+            if (cap.id !== 'realtime') return [card]
+            return [
+              card,
+              <EtfRealtimeFallback
+                key="etf_realtime_fallback"
+                matrix={matrix.data}
+                fallback={prefs.data?.etf_realtime_provider ?? ''}
+                primary={cap.current}
+                pendingKey={pendingKey}
+                onSelect={provider => etfFallbackMut.mutate(provider)}
+              />,
+            ]
+          })}
         </div>
       )}
     </section>

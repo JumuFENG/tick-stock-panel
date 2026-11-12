@@ -2306,6 +2306,7 @@ export type ProviderField =
   | 'full_minute_data_provider'
   | 'depth5_data_provider'
   | 'realtime_data_provider'
+  | 'etf_realtime_provider'
   | 'financial_data_provider'
 
 /** 能力路由矩阵中的一个候选源 (candidates 只含当前确实可提供该能力的源) */
@@ -2548,6 +2549,8 @@ export interface Preferences {
   minute_history_days?: number | null
   depth5_data_provider?: string
   realtime_data_provider?: string
+  /** ETF 实时行情备用源; 主实时源给不出 ETF 时只补自选/监控里的 ETF。空 = 不启用 */
+  etf_realtime_provider?: string
   financial_data_provider?: string
   data_source_job_timeout_s: number
   data_source_long_job_timeout_s: number

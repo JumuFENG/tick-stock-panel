@@ -496,6 +496,18 @@ def get_realtime_data_provider() -> str:
     return _validated_provider(provider, "realtime_data_provider")
 
 
+def get_etf_realtime_provider() -> str:
+    """ETF 实时行情的备用源; 空字符串 = 不启用。
+
+    主实时源给不出 ETF 时 (如 fuyao 无 ETF 快照) 才启用, 只补自选/监控
+    需要的 ETF 代码, 不拉全市场 ETF。非法/已卸载的源回退为空。
+    """
+    raw = str(load().get("etf_realtime_provider", "") or "").strip().lower()
+    if not raw or raw == "tickflow":  # tickflow 走自己的按码补拉路径, 不作为 ETF 备用源
+        return ""
+    return _validated_provider(raw, "etf_realtime_provider")
+
+
 def get_financial_provider() -> str:
     provider = str(load().get("financial_data_provider", "tickflow") or "tickflow").lower()
     return _validated_provider(provider, "financial_data_provider")

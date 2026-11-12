@@ -4,7 +4,7 @@
 注入 custom loader 注册表后各 service 无需改动即可路由到本 provider。
 
 声明 `daily` / `minute` / `realtime` / `depth5`: klines 与 quotes 都支持逗号批量
-code (服务端单请求上限 100 只), 全市场一轮 = 几十个请求。声明 `minute` 但**不声明**
+code, 全市场一轮 = 几十个请求(约 10s)。声明 `minute` 但**不声明**
 `full_minute`: 上游 1 分钟是逐票读取(无全市场端点), 顶不住 minute_refresh 的全市场
 修复轮; 盘中分时按可见标的走 `/api/kline/minute-batch` 按需拉取。没有除权因子,
 `adj_factor` 回退 TickFlow。tlines 恒空。
@@ -45,8 +45,11 @@ from app.plugins.pylone.client import PyloneClient, PyloneError, base_url
 logger = logging.getLogger(__name__)
 
 _DATASETS = ("daily", "minute", "realtime", "depth5")
-# 服务端单请求上限 100 只(实测 800 只也只返回 100 只); 也决定首次同步每个
-# 日期分区留下的 part 文件数, 下一次同步会合并成单个 part.parquet
+# K线/实时快照单请求批大小; 也决定首次同步每个日期分区留下的 part 文件数,
+# 下一次同步会合并成单个 part.parquet。
+# 实时不放大批: stockrt 一次 quotes 调用按上游 60 只并发分组, 600 只/批 = 10 组,
+# 实测在本机 pylone 上稳定 30s 超时(100 只/批 = 2 组, 正常约 0.2s), 单批失败面
+# 也大 6 倍。100 是这台服务上唯一验证过的批大小。
 _BATCH = 100
 # 1 分钟只取尾部根数(上游无日期区间参数); 实测最多约 320 根/2 个交易日,
 # 1000 是"上游将来加深历史也不用改插件"的余量。
@@ -63,6 +66,16 @@ _PREFIX = {"SH": "sh", "SZ": "sz", "BJ": "bj"}
 _EXCHANGE = {v: k for k, v in _PREFIX.items()}
 # 实时快照覆盖的资产类型(指数由 get_realtime_indices 单独补拉)
 _QUOTE_KINDS = {"ABStock", "BJStock", "ETF", "LOF", "stock"}
+# ETF/LOF 快照受 realtime_pull_etf 偏好控制(与 tickflow 的 CN_ETF universe 同义);
+# 关闭时整池少约 16 个批次, 也避开上游 SH ETF 批次的 500/超时
+_ETF_KINDS = {"ETF", "LOF"}
+
+
+def _pull_etf() -> bool:
+    """是否拉取 ETF/LOF 快照 (偏好默认关)。"""
+    from app.services import preferences
+
+    return preferences.get_realtime_pull_etf()
 
 
 def _pylone_code(symbol: str) -> str:
@@ -229,6 +242,7 @@ class PyloneProvider:
         self.config = _PyloneConfig()
         self._client: PyloneClient | None = None
         self._active_codes: list[str] = []  # 实时快照标的池
+        self._active_kinds: dict[str, str] = {}  # code → typekind, 按偏好裁剪用
 
     def close(self) -> None:  # loader.load_all 重建注册表时会对每个 provider 调 close
         if self._client is not None:
@@ -250,11 +264,12 @@ class PyloneProvider:
         except PyloneError as e:
             logger.warning("pylone 标的信息拉取失败: %s", e)
             return
-        self._active_codes = [
-            str(r.get("code"))
-            for r in rows
+        eligible = [
+            r for r in rows
             if r.get("code") and not r.get("quit_date") and str(r.get("typekind")) in _QUOTE_KINDS
         ]
+        self._active_codes = [str(r.get("code")) for r in eligible]
+        self._active_kinds = {str(r.get("code")): str(r.get("typekind")) for r in eligible}
 
     def get_daily(
         self,
@@ -362,15 +377,21 @@ class PyloneProvider:
         return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame(schema=_MINUTE_SCHEMA)
 
     def get_realtime(self) -> list[dict]:
-        """全市场实时快照 → 内部 realtime records。失败软返回空列表(不阻断轮询)。"""
+        """全市场实时快照 → 内部 realtime records。失败软返回空列表(不阻断轮询)。
+
+        ETF/LOF 仅在 realtime_pull_etf 开启时拉取, 与 tickflow 的 universe 口径一致。
+        """
         self._load_active_codes()
         if not self._active_codes:
             logger.warning("pylone 实时标的池为空(标的信息拉取失败?)")
             return []
+        codes = self._active_codes
+        if not _pull_etf():
+            codes = [c for c in codes if self._active_kinds.get(c) not in _ETF_KINDS]
         fetched_ms = int(time.time() * 1000)
         records: list[dict] = []
-        for index in range(0, len(self._active_codes), _BATCH):
-            batch = self._active_codes[index:index + _BATCH]
+        for index in range(0, len(codes), _BATCH):
+            batch = codes[index:index + _BATCH]
             try:
                 data = self._get_client().quotes(batch)
             except PyloneError as e:
@@ -403,6 +424,29 @@ class PyloneProvider:
             logger.warning("pylone 指数行情拉取失败: %s", e)
             return None
         logger.info("pylone 指数行情拉取完成: %d 条(请求 %d 只)", len(records), len(codes))
+        return records
+
+    def get_realtime_symbols(self, symbols: list[str], *, asset_type: str = "stock") -> list[dict] | None:
+        """按需补拉指定标的快照(自选/监控 demand 缺的标的, 如关闭全量 ETF 后的自选 ETF)。
+
+        与 tdxquant 同签名; 任一批失败返回已拿到的部分, 全失败返回 None 让调用方保留旧数据。
+        """
+        codes = list(dict.fromkeys(_pylone_code(s) for s in symbols if s))
+        if not codes:
+            return []
+        fetched_ms = int(time.time() * 1000)
+        records: list[dict] = []
+        for index in range(0, len(codes), _BATCH):
+            try:
+                data = self._get_client().quotes(codes[index:index + _BATCH])
+            except PyloneError as e:
+                logger.warning("pylone 按需行情补拉失败: %s", e)
+                return records or None
+            for code, row in data.items():
+                symbol = _panel_symbol(code)
+                rec = _map_quote(symbol, row, fetched_ms, volume_to_hand=True) if symbol else None
+                if rec is not None:
+                    records.append(rec)
         return records
 
     # ---- 设置页试拉 ----
