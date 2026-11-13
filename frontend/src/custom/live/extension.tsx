@@ -13,7 +13,7 @@ import { fmtPct, fmtPrice, priceColorClass } from '@/lib/format'
 import { api, type WatchlistImportCandidate } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { useImportCandidates } from '@/lib/useImportCandidates'
-import type { FrontendExtension, FrontendSlotRegistration } from '@/extensions/types'
+import type { FrontendExtension } from '@/extensions/types'
 
 import {
   liveApi,
@@ -810,7 +810,7 @@ const extension: FrontendExtension = {
     { id: 'live', routeId: 'live', label: '实盘', icon: Radio, order: 55 },
   ],
   slots: [
-    { name: 'watchlist.import.source', id: 'live-watchlist-import', order: 80, component: LiveImportSource as FrontendSlotRegistration['component'] },
+    { name: 'watchlist.import.source', id: 'live-watchlist-import', order: 80, component: LiveImportSource },
   ],
 }
 
