@@ -703,6 +703,9 @@ function minuteScopeFor(rows: { symbol: string; asset_type?: string }[]): string
 
 // ===== 主页面 =====
 
+// 上次选中的分组: 只活在本次页面会话的内存里, SPA 内切页返回时恢复, 刷新后回到 all
+let lastGroup: WatchlistGroupFilter = 'all'
+
 export function Watchlist() {
   const theme = useTheme()
   const qc = useQueryClient()
@@ -728,12 +731,15 @@ export function Watchlist() {
   const [customizerOpen, setCustomizerOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [searchParams] = useSearchParams()
-  const initialGroup = (searchParams.get('group') as WatchlistGroupFilter | null) ?? 'all'
+  const initialGroup = (searchParams.get('group') as WatchlistGroupFilter | null) ?? lastGroup
   const [selectedGroup, setSelectedGroup] = useState<WatchlistGroupFilter>(initialGroup)
+  useEffect(() => {
+    lastGroup = selectedGroup
+  }, [selectedGroup])
   // URL ?group= 变化时同步选中分组 (侧边栏二级菜单切换分组时触发)
   useEffect(() => {
-    const g = (searchParams.get('group') as WatchlistGroupFilter | null) ?? 'all'
-    setSelectedGroup(g)
+    const g = searchParams.get('group') as WatchlistGroupFilter | null
+    if (g) setSelectedGroup(g)
   }, [searchParams])
   const columnsLoaded = useRef(false)
 

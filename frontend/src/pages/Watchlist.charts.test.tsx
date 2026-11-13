@@ -186,3 +186,32 @@ it('keeps one stock across sorting, refreshes and group cards when an older back
   expect(host.querySelectorAll('button[aria-label^="快速加入自选"]')).toHaveLength(0)
   expect([...host.querySelectorAll('button')].filter(el => el.textContent?.includes(target))).toHaveLength(1)
 })
+
+it('restores the selected group when coming back to the page without a reload', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
+  vi.spyOn(api, 'watchlistList').mockResolvedValue({ symbols: [{ symbol: existing, added_at: '2026-11-04' }] })
+  vi.spyOn(api, 'watchlistGroups').mockResolvedValue({ groups: [{ id: 'g1', name: '半导体', color: 'sky' }] })
+  vi.spyOn(api, 'watchlistEnriched').mockResolvedValue({
+    rows: [{ symbol: existing, asset_type: 'stock', close: 10 }], as_of: null, elapsed_ms: 0,
+  })
+  vi.spyOn(api, 'klineDailyBatch').mockResolvedValue({ data: {} })
+  vi.spyOn(api, 'klineMinuteBatch').mockResolvedValue({ data: {} })
+  const page = () => (
+    <MemoryRouter><QueryClientProvider client={client}><Watchlist /></QueryClientProvider></MemoryRouter>
+  )
+  const groupTab = () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+    .find(el => el.textContent?.includes('半导体'))!
+  const selectedTab = () => host.querySelector('[role="tab"][aria-selected="true"]')?.textContent ?? ''
+
+  await act(async () => root.render(page()))
+  await settle()
+  await act(async () => groupTab().click())
+  await settle()
+  expect(selectedTab()).toContain('半导体')
+
+  // 离开页面 (路由卸载) 再回来, 不刷新浏览器
+  await act(async () => root.render(<div />))
+  await act(async () => root.render(page()))
+  await settle()
+  expect(selectedTab()).toContain('半导体')
+})
