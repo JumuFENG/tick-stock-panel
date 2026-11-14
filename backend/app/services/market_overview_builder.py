@@ -88,6 +88,56 @@ def _quote_status(quote_service) -> dict:
     return qs.status()
 
 
+def _index_daily_fallback(repo, symbols: list[str], as_of: date | None) -> list[dict]:
+    """用 kline_index_daily 最近两根收盘补齐指数读数 (实时缓存没有该标的时)。"""
+    placeholders = ", ".join("?" for _ in symbols)
+    try:
+        db_rows = repo.execute_all(
+            f"""
+            WITH ranked AS (
+                SELECT symbol, date, close,
+                       row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
+                FROM kline_index_daily
+                WHERE symbol IN ({placeholders})
+                  AND (? IS NULL OR date <= ?)
+            ), latest AS (
+                SELECT symbol,
+                       max(CASE WHEN rn = 1 THEN date END) AS date,
+                       max(CASE WHEN rn = 1 THEN close END) AS last_price,
+                       max(CASE WHEN rn = 2 THEN close END) AS prev_close
+                FROM ranked
+                WHERE rn <= 2
+                GROUP BY symbol
+            )
+            SELECT symbol, date, last_price, prev_close
+            FROM latest
+            """,
+            [*symbols, as_of, as_of],
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    rows: list[dict] = []
+    for symbol, dt, last_price, prev_close in db_rows:
+        change_amount = None
+        change_pct = None
+        lp = _finite(last_price)
+        pc = _finite(prev_close)
+        if lp is not None and pc not in (None, 0):
+            change_amount = lp - pc
+            change_pct = change_amount / pc * 100
+        rows.append({
+            "symbol": symbol,
+            "name": CORE_INDEX_NAMES.get(symbol),
+            "date": str(dt) if dt else None,
+            "last_price": lp,
+            "close": lp,
+            "prev_close": pc,
+            "change_amount": change_amount,
+            "change_pct": change_pct,
+        })
+    return rows
+
+
 def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
     rows: list[dict] = []
     if quote_service and as_of is None:
@@ -95,51 +145,12 @@ def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
         if not df.is_empty():
             rows = df.to_dicts()
 
-    if not rows and repo:
-        placeholders = ", ".join("?" for _ in CORE_INDEX_SYMBOLS)
-        try:
-            db_rows = repo.execute_all(
-                f"""
-                WITH ranked AS (
-                    SELECT symbol, date, close,
-                           row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-                    FROM kline_index_daily
-                    WHERE symbol IN ({placeholders})
-                      AND (? IS NULL OR date <= ?)
-                ), latest AS (
-                    SELECT symbol,
-                           max(CASE WHEN rn = 1 THEN date END) AS date,
-                           max(CASE WHEN rn = 1 THEN close END) AS last_price,
-                           max(CASE WHEN rn = 2 THEN close END) AS prev_close
-                    FROM ranked
-                    WHERE rn <= 2
-                    GROUP BY symbol
-                )
-                SELECT symbol, date, last_price, prev_close
-                FROM latest
-                """,
-                [*CORE_INDEX_SYMBOLS, as_of, as_of],
-            )
-        except Exception:  # noqa: BLE001
-            db_rows = []
-        for symbol, dt, last_price, prev_close in db_rows:
-            change_amount = None
-            change_pct = None
-            lp = _finite(last_price)
-            pc = _finite(prev_close)
-            if lp is not None and pc not in (None, 0):
-                change_amount = lp - pc
-                change_pct = change_amount / pc * 100
-            rows.append({
-                "symbol": symbol,
-                "name": CORE_INDEX_NAMES.get(symbol),
-                "date": str(dt) if dt else None,
-                "last_price": lp,
-                "close": lp,
-                "prev_close": pc,
-                "change_amount": change_amount,
-                "change_pct": change_pct,
-            })
+    # 实时缓存可能还没覆盖新增的核心指数(如北证50), 缺的用日K最近两根补上,
+    # 否则盘前/周末那一格是空白。全空时与原行为一致。
+    if repo:
+        missing = [s for s in CORE_INDEX_SYMBOLS if s not in {r.get("symbol") for r in rows}]
+        if missing:
+            rows.extend(_index_daily_fallback(repo, missing, as_of))
 
     by_symbol = {r.get("symbol"): r for r in rows}
     out = []

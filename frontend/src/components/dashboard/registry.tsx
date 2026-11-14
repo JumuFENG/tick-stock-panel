@@ -278,7 +278,7 @@ export const WIDGET_DEFS: WidgetDef[] = [
   {
     id: 'indices', label: '指数行情', icon: Gauge, minW: 4, minH: 2, defW: 12, defH: 2,
     render: ctx => (
-      <div className="grid h-full grid-cols-2 gap-1 md:grid-cols-4">
+      <div className="grid h-full grid-cols-2 gap-1 md:grid-cols-5">
         {ctx.data.indices.map(item => <IndexTicker key={item.symbol} item={item} />)}
       </div>
     ),

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Request
 
 from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
+from app.services.market_overview_builder import _index_quotes as build_index_quotes
 from app.services.screener import ScreenerService
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
@@ -237,59 +238,10 @@ def _quote_status(request: Request) -> dict:
 
 def _index_quotes(request: Request, as_of: date | None = None) -> list[dict]:
     qs = getattr(request.app.state, "quote_service", None)
-    rows: list[dict] = []
-    if qs and as_of is None:
-        df = qs.get_index_quotes(list(CORE_INDEX_SYMBOLS))
-        if not df.is_empty():
-            rows = df.to_dicts()
-
-    if not rows:
-        repo = getattr(request.app.state, "repo", None)
-        if repo:
-            placeholders = ", ".join("?" for _ in CORE_INDEX_SYMBOLS)
-            try:
-                db_rows = repo.execute_all(
-                    f"""
-                    WITH ranked AS (
-                        SELECT symbol, date, close,
-                               row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-                        FROM kline_index_daily
-                        WHERE symbol IN ({placeholders})
-                          AND (? IS NULL OR date <= ?)
-                    ), latest AS (
-                        SELECT symbol,
-                               max(CASE WHEN rn = 1 THEN date END) AS date,
-                               max(CASE WHEN rn = 1 THEN close END) AS last_price,
-                               max(CASE WHEN rn = 2 THEN close END) AS prev_close
-                        FROM ranked
-                        WHERE rn <= 2
-                        GROUP BY symbol
-                    )
-                    SELECT symbol, date, last_price, prev_close
-                    FROM latest
-                    """,
-                    [*CORE_INDEX_SYMBOLS, as_of, as_of],
-                )
-            except Exception:  # noqa: BLE001
-                db_rows = []
-            for symbol, dt, last_price, prev_close in db_rows:
-                change_amount = None
-                change_pct = None
-                lp = _finite(last_price)
-                pc = _finite(prev_close)
-                if lp is not None and pc not in (None, 0):
-                    change_amount = lp - pc
-                    change_pct = change_amount / pc * 100
-                rows.append({
-                    "symbol": symbol,
-                    "name": CORE_INDEX_NAMES.get(symbol),
-                    "date": str(dt) if dt else None,
-                    "last_price": lp,
-                    "close": lp,
-                    "prev_close": pc,
-                    "change_amount": change_amount,
-                    "change_pct": change_pct,
-                })
+    repo = getattr(request.app.state, "repo", None)
+    # 装配逻辑与 /api/overview/market 共用一处 (market_overview_builder._index_quotes),
+    # 避免两处各自维护缺指数补齐规则。
+    rows = build_index_quotes(repo, qs, as_of)
 
     by_symbol = {r.get("symbol"): r for r in rows}
     out = []

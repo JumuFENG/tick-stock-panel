@@ -181,6 +181,25 @@ def test_failed_index_refresh_keeps_last_known_good_cache(monkeypatch):
     assert service.get_index_quotes().to_dicts() == cached.to_dicts()
 
 
+def test_partial_index_refresh_keeps_missing_symbol_from_prev_cache(monkeypatch):
+    """fuyao 北交所批失败时只返回沪深行: 缺的 symbol 沿用上轮缓存, 不让日K兜底顶替。"""
+    service = qs.QuoteService()
+    _disable_record_processing_side_effects(monkeypatch, service)
+    service._index_quotes_cache = service._build_index_quotes(
+        [_index_rec("000001.SH"), _index_rec("899050.BJ")],
+    )
+    service._index_symbol_count = 2
+
+    service._process_full_market_records(
+        [_stock_rec(), _index_rec("000001.SH")],
+        t0=time.perf_counter(),
+        now_ts=time.perf_counter(),
+    )
+
+    assert {r["symbol"] for r in service.get_index_quotes().to_dicts()} == {"000001.SH", "899050.BJ"}
+    assert service._index_symbol_count == 2
+
+
 def test_successful_empty_index_refresh_clears_cache(monkeypatch):
     service = qs.QuoteService()
     _disable_record_processing_side_effects(monkeypatch, service)

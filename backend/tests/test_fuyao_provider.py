@@ -312,13 +312,28 @@ def test_realtime_indices_maps_and_keeps_volume_unit(monkeypatch):
     assert r["volume"] == 576656606  # 不做 /100
 
 
-def test_realtime_indices_skips_bj_symbols(monkeypatch):
-    """北交所指数扶摇不支持, 未知代码会整批 1002 连坐 → .BJ 直接跳过不进请求。"""
+def test_realtime_indices_sends_bj_symbols_separately(monkeypatch):
+    """北交所指数单独成批: 未知 .BJ 的 1002 连坐不会拖掉沪深核心指数。"""
     provider, fake = _index_provider_with(monkeypatch, rows=[])
     assert provider.get_realtime_indices(["899050.BJ", "000001.SH"]) == []
-    assert fake.calls == [["000001.SH"]]
-    assert provider.get_realtime_indices(["899050.BJ"]) == []
-    assert fake.calls == [["000001.SH"]]  # 全 .BJ 时根本不发请求
+    assert fake.calls == [["000001.SH"], ["899050.BJ"]]
+
+
+def test_realtime_indices_bj_failure_keeps_hs_rows(monkeypatch):
+    class _BjFails(_FakeIndexClient):
+        def index_snapshot(self, thscodes):
+            if any(c.upper().endswith(".BJ") for c in thscodes):
+                self.calls.append(list(thscodes))
+                raise fc.FuyaoError("扶摇接口错误 code=1002: Unknown thscode")
+            return super().index_snapshot(thscodes)
+
+    fake = _BjFails(rows=[_row("000001.SH", price_change_ratio_pct=0.86)], server_ts=1787542612000)
+    monkeypatch.setattr(fp, "fuyao_client", type("M", (), {"FuyaoClient": lambda **kw: fake}))
+    monkeypatch.setattr(fp, "get_api_key", lambda: "test-key")
+    provider = FuyaoProvider()
+    assert [r["symbol"] for r in provider.get_realtime_indices(["899050.BJ", "000001.SH"])] == ["000001.SH"]
+    # 全是北交所代码且失败 → None (上层保留上轮缓存), 不当成"成功但无数据"
+    assert provider.get_realtime_indices(["899050.BJ"]) is None
 
 
 def test_realtime_indices_error_returns_none(monkeypatch):

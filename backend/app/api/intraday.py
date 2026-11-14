@@ -134,18 +134,27 @@ def index_quotes(
     request: Request,
     symbols: str | None = Query(None, description="逗号分隔的指数 symbol 列表"),
 ):
-    """返回实时指数行情缓存，不触发 TickFlow 请求。"""
+    """返回实时指数行情缓存，不触发 TickFlow 请求。
+
+    缓存里缺的标的(如新增的核心指数尚未被实时轮询覆盖)用日K最近两根补齐,
+    否则整批请求里只要缺一只, 这一只就永远空白 (原先仅在缓存整体为空时才兜底)。
+    """
     symbol_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
     qs = _get_quote_service(request)
-    if not qs:
-        rows = _fallback_index_quotes_from_daily(request, symbol_list)
-        return {"rows": rows, "count": len(rows), "source": "index_daily"}
-    df = qs.get_index_quotes(symbol_list)
-    rows = df.to_dicts() if not df.is_empty() else []
-    if not rows:
-        rows = _fallback_index_quotes_from_daily(request, symbol_list)
-        return {"rows": rows, "count": len(rows), "source": "index_daily"}
-    return {"rows": rows, "count": len(rows), "source": "realtime"}
+    rows = qs.get_index_quotes(symbol_list).to_dicts() if qs else []
+    # 指定 symbol 时补缓存缺的那几只; 未指定时只在缓存整体为空才兜底全量
+    # (与改动前一致, 缓存非空却用日K覆盖会把实时读数换掉)。
+    fell_back = False
+    if symbol_list:
+        missing = [s for s in symbol_list if s not in {r.get("symbol") for r in rows}]
+        if missing:
+            rows.extend(_fallback_index_quotes_from_daily(request, missing))
+            fell_back = True
+    elif not rows:
+        rows = _fallback_index_quotes_from_daily(request, None)
+        fell_back = True
+    source = "realtime" if rows and not fell_back else "index_daily"
+    return {"rows": rows, "count": len(rows), "source": source}
 
 
 @router.get("/stream")

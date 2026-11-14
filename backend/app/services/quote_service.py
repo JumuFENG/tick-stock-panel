@@ -1138,8 +1138,10 @@ class QuoteService:
             self._symbol_count = len(stock_records)
             self._etf_symbol_count = len(etf_records)
             if replace_index_cache:
-                self._index_symbol_count = len(index_records)
-                self._index_quotes_cache = self._build_index_quotes(index_records)
+                self._index_quotes_cache = self._merge_index_quotes(
+                    self._build_index_quotes(index_records), self._index_quotes_cache, all_index_symbols,
+                )
+                self._index_symbol_count = self._index_quotes_cache.height
             else:
                 logger.info("指数本轮获取失败,沿用上轮缓存: %d 只", self._index_symbol_count)
 
@@ -1348,6 +1350,27 @@ class QuoteService:
         if "last_price" in df.columns and "close" not in df.columns:
             df = df.with_columns(pl.col("last_price").alias("close"))
         return df
+
+    @staticmethod
+    def _merge_index_quotes(
+        new: pl.DataFrame, prev: pl.DataFrame | None, all_symbols: set[str],
+    ) -> pl.DataFrame:
+        """分批拉取时某批失败(如 fuyao 北交所批)会让该批 symbol 从缓存消失,
+        用上轮同 symbol 的行补回, 否则日K兜底会把昨收当实时价展示。
+
+        shortcut: 补回的行没有时效上限, 该 symbol 恢复前一直沿用上轮读数;
+        需要「实时价必须是当日」时再按 timestamp 加当日约束。
+        """
+        # 整批为空沿用既有语义: 视为失败并清空缓存
+        if new.is_empty() or prev is None or prev.is_empty():
+            return new
+        kept = prev.filter(
+            pl.col("symbol").is_in(all_symbols) & ~pl.col("symbol").is_in(new["symbol"].to_list()),
+        )
+        if kept.is_empty():
+            return new
+        logger.warning("指数实时本轮缺 %d 只, 沿用上轮缓存行: %s", kept.height, kept["symbol"].to_list())
+        return pl.concat([new, kept], how="diagonal")
 
     @staticmethod
     def _market_phase() -> str:
