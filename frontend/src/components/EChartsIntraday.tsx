@@ -32,6 +32,8 @@ interface Props {
   priceLines?: { value: number; label?: string; color?: string }[]
   showLimitLines?: boolean
   showAvgLine?: boolean
+  /** 刻度标签画进图内, 网格左右撑满 — 看板小卡片用; 默认 false 保持既有页面留白 */
+  fitWidth?: boolean
 }
 
 const fmtAmt = fmtBigNum
@@ -40,7 +42,7 @@ function isValidPrice(v: number | null | undefined): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v > 0
 }
 
-function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: (number | null)[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], assetType?: Props['assetType']): EChartsOption {
+function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: (number | null)[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], assetType?: Props['assetType'], fitWidth = false): EChartsOption {
   const digits = pricePrecision(assetType)
   const limitLinesActive = assetType !== 'index' && showLimitLines && !priceLimit?.no_limit
   // 将数据映射到全天时间轴上的正确位置
@@ -150,6 +152,11 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
   const xAxisLabelFormatter = (_value: string, idx: number) => {
     return xAxisLabelMap[idx] ?? ''
   }
+  // 竖向网格线每半小时一条 (242 根全画会把图压成灰底); 11:30 与 13:00 相邻,
+  // 只留 11:30 当天中分界, 首尾 9:30/15:00 由 showMinLine/showMaxLine 自带
+  const HALF_HOUR_LINES = new Set([
+    '10:00', '10:30', '11:00', '11:30', '13:30', '14:00', '14:30',
+  ])
 
   return {
     animation: false,
@@ -180,8 +187,8 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
       link: [{ xAxisIndex: 'all' }],
     },
     grid: [
-      { left: 60, right: 55, top: 24, bottom: '34%' },
-      { left: 60, right: 55, top: '69%', bottom: 20 },
+      { left: fitWidth ? 0 : 60, right: fitWidth ? 0 : 55, top: 24, bottom: '34%' },
+      { left: fitWidth ? 0 : 60, right: fitWidth ? 0 : 55, top: '69%', bottom: 20 },
     ],
     xAxis: [
       {
@@ -207,6 +214,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
         },
         axisLine: { show: false },
         axisLabel: {
+          ...(fitWidth ? { alignMinLabel: 'left' as const, alignMaxLabel: 'right' as const } : {}),
           color: ct.text,
           fontSize: 10,
           fontFamily: 'JetBrains Mono, monospace',
@@ -216,6 +224,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
         axisTick: { show: false },
         splitLine: {
           show: true,
+          interval: (_idx: number, value: string) => HALF_HOUR_LINES.has(value),
           lineStyle: { color: ct.grid },
         },
       },
@@ -250,6 +259,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
           },
         },
         axisLabel: {
+          ...(fitWidth ? { inside: true, align: 'left' as const, padding: [0, 0, 0, 2] } : {}),
           color: ct.text,
           fontSize: 10,
           fontFamily: 'JetBrains Mono, monospace',
@@ -288,6 +298,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
           },
         },
         axisLabel: {
+          ...(fitWidth ? { inside: true, align: 'right' as const, padding: [0, 2, 0, 0] } : {}),
           color: ct.text,
           fontSize: 10,
           fontFamily: 'JetBrains Mono, monospace',
@@ -348,6 +359,7 @@ export function EChartsIntraday({
   priceLines,
   showLimitLines = true,
   showAvgLine = true,
+  fitWidth = false,
 }: Props) {
   const digits = pricePrecision(assetType)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -463,12 +475,12 @@ export function EChartsIntraday({
       }
       fullDayToDataIdx.current = mapping
 
-      chart.setOption(buildOption(data, prevClose, avgPrices, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, averageVisible, priceLines, assetType), true)
+      chart.setOption(buildOption(data, prevClose, avgPrices, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, averageVisible, priceLines, assetType, fitWidth), true)
     } else {
       fullDayToDataIdx.current = new Map()
       chart.clear()
     }
-  }, [data, prevClose, height, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, averageVisible, priceLines, assetType])
+  }, [data, prevClose, height, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, averageVisible, priceLines, assetType, fitWidth])
 
   useEffect(() => {
     return () => {

@@ -6,13 +6,16 @@
  */
 import type { CSSProperties } from 'react'
 import type { ReactNode } from 'react'
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { BarChart3, BellRing, Flame, Gauge, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
-import type { AlertEvent, OverviewMarket } from '@/lib/api'
+import { useQuery } from '@tanstack/react-query'
+import { ArrowUpRight, BarChart3, BellRing, Flame, Gauge, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
+import { api, type AlertEvent, type OverviewMarket } from '@/lib/api'
+import { QK } from '@/lib/queryKeys'
 import { fmtBigNum } from '@/lib/format'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import type { DimensionMembersTarget } from '@/components/DimensionMembersDialog'
+import { CORE_INDEXES } from '@/components/Layout'
 import { SealedBadge } from '@/components/SealedBadge'
 import { scoreColor, fmtPrice, fmtStockPct, pctClass, compactCount, SectionTitle, MiniMetric, KpiCell, StockNameButton } from './shared'
 import { EmotionScoreConfigDialog } from './EmotionScoreConfigDialog'
@@ -21,7 +24,14 @@ import {
   stockListNav, rankNav,
 } from './widgets'
 import type { DashboardItem, WidgetType } from './layout'
+import { GRID_MARGIN, GRID_ROW_HEIGHT } from './layout'
 import { ExternalLinkWidget } from './ExternalLinkWidget'
+
+/** 分时图按需加载: echarts 体积大, 只在真的摆了这块卡片时才拉取 */
+const EChartsIntraday = lazy(() => import('@/components/EChartsIntraday').then(m => ({ default: m.EChartsIntraday })))
+
+/** 看板分时图选中的指数 (核心四只之一), 记住上次选择 */
+const INTRADAY_LS_KEY = 'dashboard_index_minute_symbol'
 
 /** 渲染上下文: 数据切片与交互回调(由 Dashboard 页提供, 组件不自取数据) */
 export interface WidgetCtx {
@@ -110,6 +120,70 @@ function LadderMetric({ to, label, className, children }: {
   )
 }
 
+/** 指数分时 — 数据走 /api/index/minute(实时接口, 后端仅当日有效), 昨收取自看板指数行情 */
+function IndexIntradayWidget({ ctx, height }: { ctx: WidgetCtx; height: number }) {
+  const [symbol, setSymbol] = useState(
+    () => localStorage.getItem(INTRADAY_LS_KEY) ?? CORE_INDEXES[0].symbol,
+  )
+  const day = ctx.data.as_of?.slice(0, 10) ?? ''
+  const prevClose = ctx.data.indices.find(i => i.symbol === symbol)?.prev_close ?? undefined
+  const minute = useQuery({
+    queryKey: QK.indexMinute(symbol, day),
+    queryFn: () => api.indexMinute(symbol),
+    refetchInterval: 60_000,
+    staleTime: 55_000,
+  })
+  const rows = minute.data?.rows ?? []
+  const onSymbolChange = (value: string) => {
+    setSymbol(value)
+    localStorage.setItem(INTRADAY_LS_KEY, value)
+  }
+  return (
+    <div className="flex h-full flex-col">
+      <SectionTitle
+        icon={LineChart}
+        title="指数分时"
+        hint={
+          <select
+            aria-label="选择分时指数"
+            className="cursor-pointer rounded bg-transparent text-[10px] text-muted outline-none hover:text-accent focus-visible:text-accent"
+            value={symbol}
+            onChange={event => onSymbolChange(event.target.value)}
+          >
+            {CORE_INDEXES.map(item => <option key={item.symbol} value={item.symbol}>{item.name}</option>)}
+          </select>
+        }
+      />
+      {rows.length > 0 ? (
+        <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted">图表加载中…</div>}>
+          <EChartsIntraday data={rows} assetType="index" prevClose={prevClose} height={height} fitWidth />
+        </Suspense>
+      ) : (
+        <div className="flex flex-1 items-center justify-center text-xs text-muted">
+          {minute.isLoading ? '加载中…' : '暂无分时数据'}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** 成交额卡片副行: 均额 + 较昨日同一时刻的增量 (昨日同时刻没采到就不显示第二行) */
+function AmountKpiSub({ amount }: { amount: OverviewMarket['amount'] }) {
+  const prev = amount.prev_same_time
+  if (prev == null || prev <= 0) return <>均额 {fmtBigNum(amount.avg)}</>
+  const delta = amount.total - prev
+  const pct = (delta / prev) * 100
+  return (
+    <>
+      均额 {fmtBigNum(amount.avg)}
+      <br />
+      <span className={delta >= 0 ? 'text-bull' : 'text-bear'}>
+        较昨同刻 {delta >= 0 ? '+' : '-'}{fmtBigNum(Math.abs(delta))} ({pct >= 0 ? '+' : ''}{pct.toFixed(1)}%)
+      </span>
+    </>
+  )
+}
+
 function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
   const { data, hasDepth, isSealedDegrade, sealedReady } = ctx
   const strongUp = data.breadth.strong_up ?? 0
@@ -120,8 +194,7 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
   const topStocks = (highestTier?.stocks ?? []).filter(stock => stock.symbol).slice(0, 3)
   const highestBoards = `${data.limit.max_boards || 0}板`
   return (
-    <div className="grid h-full grid-cols-3 gap-1 xl:grid-cols-6">
-      <KpiCell label="个股涨 / 平 / 跌" value={<><span className="text-bull">{data.breadth.up}</span><span className="text-muted">/</span><span className="text-muted">{data.breadth.flat}</span><span className="text-muted">/</span><span className="text-bear">{data.breadth.down}</span></>} sub={`上涨率 ${data.breadth.up_pct.toFixed(1)}%`} />
+    <div className="grid h-full grid-cols-3 gap-1 xl:grid-cols-5">
       <KpiCell label="强势 / 弱势" value={<><span className="text-bull">{strongUp}</span><span className="text-muted">/</span><span className="text-bear">{strongDown}</span></>} sub="涨跌 ≥3%" />
       <KpiCell
         label={<span className="inline-flex items-center gap-1">涨停 / 跌停<SealedBadge degraded={isSealedDegrade} hasDepth={hasDepth} isHistorical={false} sealedReady={sealedReady} sealedCountsUp={{ real: data.limit.limit_up, fake: data.limit.fake_up ?? 0, pending: 0 }} sealedCountsDown={{ real: data.limit.limit_down, fake: data.limit.fake_down ?? 0, pending: 0 }} rawUp={data.limit.limit_up + (data.limit.fake_up ?? 0)} rawDown={data.limit.limit_down + (data.limit.fake_down ?? 0)} invalidateKeys={['overview-market', 'limit-ladder']} /></span>}
@@ -146,7 +219,7 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
           </span>
         ) : `梯队 ${data.limit.tiers.length}`}
       />
-      <KpiCell label="成交额" value={fmtBigNum(data.amount.total)} sub={`均额 ${fmtBigNum(data.amount.avg)}`} />
+      <KpiCell label="成交额" value={fmtBigNum(data.amount.total)} sub={<AmountKpiSub amount={data.amount} />} />
       <KpiCell label="换手 / 量比" value={`${fmtPrice(data.activity.avg_turnover, 1)}% / ${fmtPrice(data.activity.vol_ratio, 2)}`} sub={`高换手 ${data.activity.high_turnover} · 放量占比 ${fmtPrice(data.activity.high_vol_ratio, 1)}%`} tone="accent" />
     </div>
   )
@@ -249,6 +322,12 @@ export const WIDGET_DEFS: WidgetDef[] = [
     ),
   },
   {
+    id: 'index-minute', label: '指数分时', icon: LineChart, minW: 3, minH: 6, defW: 4, defH: 9,
+    render: (ctx, item) => sectionCard(
+      <IndexIntradayWidget ctx={ctx} height={Math.max(120, item.h * (GRID_ROW_HEIGHT + GRID_MARGIN) - 56)} />,
+    ),
+  },
+  {
     id: 'industry-rank', label: '行业热度', icon: Flame, minW: 3, minH: 6, defW: 6, defH: 8,
     render: ctx => (
       <HotRankCard title="行业热度" rank={ctx.data.industry_rank}
@@ -344,8 +423,9 @@ export const DEFAULT_LAYOUT: DashboardItem[] = [
   { i: 'trend', t: 'trend', x: 6, y: 4, w: 3, h: 8 },
   { i: 'ladder', t: 'ladder', x: 9, y: 4, w: 3, h: 8 },
   { i: 'concept-rank', t: 'concept-rank', x: 0, y: 12, w: 4, h: 9 },
-  { i: 'industry-rank', t: 'industry-rank', x: 4, y: 12, w: 4, h: 9 },
-  { i: 'monitor', t: 'monitor', x: 8, y: 12, w: 4, h: 22 },
+  { i: 'index-minute', t: 'index-minute', x: 4, y: 12, w: 4, h: 9 },
+  { i: 'industry-rank', t: 'industry-rank', x: 8, y: 12, w: 4, h: 9 },
+  { i: 'monitor', t: 'monitor', x: 8, y: 21, w: 4, h: 13 },
   { i: 'gainers', t: 'gainers', x: 0, y: 21, w: 2, h: 13 },
   { i: 'losers', t: 'losers', x: 2, y: 21, w: 2, h: 13 },
   { i: 'turnover', t: 'turnover', x: 4, y: 21, w: 2, h: 13 },

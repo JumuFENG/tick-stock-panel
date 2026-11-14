@@ -23,6 +23,16 @@ describe('registry integrity', () => {
       expect(widgetDef(it.t), it.t).toBeDefined()
     }
   })
+
+  it('内置默认坐标本身不重叠 (不靠 compactLayout 兜底)', () => {
+    for (let m = 0; m < DEFAULT_LAYOUT.length; m++) {
+      for (let n = m + 1; n < DEFAULT_LAYOUT.length; n++) {
+        const a = DEFAULT_LAYOUT[m], b = DEFAULT_LAYOUT[n]
+        const overlap = !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y)
+        expect(overlap, `${a.i} × ${b.i}`).toBe(false)
+      }
+    }
+  })
   it('default layout respects grid bounds and min sizes', () => {
     for (const it of DEFAULT_LAYOUT) {
       expect(it.x).toBeGreaterThanOrEqual(0)

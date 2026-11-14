@@ -21,6 +21,8 @@ from typing import Any
 
 import polars as pl
 
+from app.config import settings
+from app.services import market_amount
 from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
 from app.services.screener import ScreenerService
@@ -463,6 +465,13 @@ def build_market_overview(
     amounts = [_finite(r.get("amount")) or 0 for r in rows]
     total_amount = sum(amounts)
     avg_amount = total_amount / total if total else 0
+    # 昨日同一时刻的累计成交额 (看板「较昨日同刻」对比); 只在实时总览采样,
+    # 历史复盘(as_of 指定)既不写也不读。取不到就是 None, 前端不显示。
+    prev_amount = None
+    if not explicit_as_of and total_amount > 0:
+        prev_amount = market_amount.observe(
+            settings.data_dir, total_amount, bool(status.get("is_trading_hours"))
+        )
 
     pct_values = [_finite(r.get("change_pct")) for r in rows]
     pct_values = [v for v in pct_values if v is not None]
@@ -608,7 +617,7 @@ def build_market_overview(
             "strong_up": strong_up,
             "strong_down": strong_down,
         },
-        "amount": {"total": total_amount, "avg": avg_amount},
+        "amount": {"total": total_amount, "avg": avg_amount, "prev_same_time": prev_amount},
         "boards": boards,
         "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down},
         "distribution": _pct_band_rows(pct_values),
