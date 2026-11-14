@@ -86,3 +86,21 @@ def test_prior_consecutive_returns_empty_without_any_partition(tmp_path):
     got = _service(tmp_path).load_prior_consecutive(date(2026, 6, 30), _CONSEC_COL)
 
     assert got.is_empty()
+
+
+def test_prior_consecutive_deduplicates_corrupt_partition_by_latest_quote(tmp_path):
+    """重复分区不能在梯队 JOIN 中放大行数; quote_ts 较新的记录优先。"""
+    _write_partition(
+        tmp_path,
+        date(2026, 6, 29),
+        {
+            "symbol": ["600000.SH", "600000.SH", "000001.SZ"],
+            _CONSEC_COL: [2, 3, 1],
+            "quote_ts": [1_780_000_000_000, None, 1_780_000_000_000],
+        },
+    )
+
+    got = _service(tmp_path).load_prior_consecutive(date(2026, 6, 30), _CONSEC_COL)
+
+    assert got.height == 2
+    assert got.filter(pl.col("symbol") == "600000.SH")["prev_consec"].item() == 2

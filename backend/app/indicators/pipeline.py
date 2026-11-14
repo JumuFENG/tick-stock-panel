@@ -47,6 +47,23 @@ from app.share_capital import apply_historical_float_shares, load_share_history
 logger = logging.getLogger(__name__)
 
 
+def _daily_partition_files(date_dirs: list[Path]) -> list[Path]:
+    """Prefer the consolidated partition over its streamed chunks when both exist.
+
+    A full live snapshot is written as part.parquet. Keeping the earlier
+    part-stream chunks in the scan would duplicate symbol/date rows and can
+    reset recursive indicators such as consecutive limit-up counts.
+    """
+    files = []
+    for date_dir in date_dirs:
+        has_full_partition = (date_dir / "part.parquet").is_file()
+        files.extend(
+            part for part in date_dir.glob("*.parquet")
+            if not (has_full_partition and part.name.startswith("part-stream-"))
+        )
+    return sorted(files)
+
+
 # ── 自定义信号缓存 ─────────────────────────────────────
 # 从 data/user_data/custom_signals/*.json 加载并编译为 Polars 表达式。
 # 两套表达式分别用于全量路径 (allow_shift=True, 支持日期偏移条件)
@@ -1649,7 +1666,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         logger.info("无日K数据, 跳过管道")
         return 0
 
-    daily_glob = parquet_glob(daily_dir)
+    daily_files = _daily_partition_files(sorted(daily_dir.glob("date=*")))
     _cast = pl.ScanCastOptions(integer_cast="allow-float")
     written = 0
 
@@ -1684,9 +1701,8 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         if new_date_dirs:
             # 计算阶段可能持续数分钟且不写分区, 先续一次心跳再开始。
             publication.heartbeat()
-            raw_new = scan_daily_parquet(parquet_glob(new_date_dirs[0], "*.parquet"), cast_options=_cast)
-            for nd in new_date_dirs[1:]:
-                raw_new = pl.concat([raw_new, scan_daily_parquet(parquet_glob(nd, "*.parquet"), cast_options=_cast)], how="diagonal_relaxed")
+            new_daily_files = _daily_partition_files(new_date_dirs)
+            raw_new = scan_daily_parquet(new_daily_files, cast_options=_cast)
             raw_new = raw_new.sort(["symbol", "date"]).collect(streaming=True)
 
             # 增量模式: 只算新日期, 但指标需要历史窗口
@@ -1740,7 +1756,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         # 3. 受除权因子影响的个股: 重算全部已有日期 (累积因子链变了)
         if symbols:
             sym_set = set(symbols)
-            raw_sym = scan_daily_parquet(daily_glob, cast_options=_cast).sort(["symbol", "date"])
+            raw_sym = scan_daily_parquet(daily_files, cast_options=_cast).sort(["symbol", "date"])
             raw_sym = raw_sym.filter(pl.col("symbol").is_in(list(sym_set)))
             raw_sym = raw_sym.collect(streaming=True)
             if not raw_sym.is_empty():
@@ -1786,8 +1802,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
 
     # ── 按 symbol 分批处理: 指标全部 over("symbol") 分组, 分批不改变结果 ──
     # 文件列表只收集一次, 批间复用 (避免每批重新展开 glob)
-    daily_files = sorted(str(p) for p in daily_dir.rglob("*.parquet"))
-    lf_all = scan_daily_parquet(daily_files, glob=False, cast_options=_cast)
+    lf_all = scan_daily_parquet(daily_files, cast_options=_cast)
     if symbols:
         sym_set = set(symbols)
         lf_all = lf_all.filter(pl.col("symbol").is_in(list(sym_set)))

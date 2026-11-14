@@ -76,6 +76,28 @@ def test_full_rebuild_overwrites_existing_partitions_without_deleting_base(tmp_p
     )["close"].to_list() == [15.0]
 
 
+def test_full_rebuild_ignores_stream_chunks_when_full_partition_exists(tmp_path, monkeypatch):
+    """A full snapshot supersedes streamed chunks in the same daily partition."""
+    _write_daily(tmp_path, "2026-07-15", 15.0)
+    chunk = tmp_path / "kline_daily" / "date=2026-07-15" / "part-stream-0.parquet"
+    pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "date": [date(2026, 7, 15)],
+        "open": [99.0], "high": [99.0], "low": [99.0], "close": [99.0],
+        "volume": [100.0], "amount": [1000.0],
+    }).write_parquet(chunk)
+    monkeypatch.setattr(pipeline, "compute_enriched", _fake_compute_enriched)
+
+    written = pipeline.run_pipeline(data_dir=tmp_path)
+
+    got = pl.read_parquet(
+        tmp_path / "kline_daily_enriched" / "date=2026-07-15" / "part.parquet"
+    )
+    assert written == 1
+    assert got.height == 1
+    assert got["close"].to_list() == [15.0]
+
+
 def test_full_rebuild_tolerates_orphan_partitions_absent_from_daily(tmp_path, monkeypatch):
     """孤儿分区 (enriched 有、日K已无): 重建告警放行, 孤儿分区原地保留不被删。
 

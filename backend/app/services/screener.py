@@ -184,10 +184,21 @@ class ScreenerService:
             if "symbol" not in cols or consec_col not in cols:
                 continue
             try:
-                return lf.select(
+                selected = lf.select(
                     "symbol",
                     pl.col(consec_col).alias("prev_consec"),
+                    *(["quote_ts"] if "quote_ts" in cols else []),
                 ).collect()
+                if selected["symbol"].n_unique() != selected.height:
+                    # A corrupt/partially merged partition must not multiply every
+                    # current-day ladder row in the join. Prefer the latest quote.
+                    if "quote_ts" in selected.columns:
+                        selected = selected.sort("quote_ts", descending=True, nulls_last=True)
+                    selected = selected.unique(subset="symbol", keep="first", maintain_order=True)
+                return selected.select(
+                    "symbol",
+                    pl.col("prev_consec"),
+                )
             except Exception as e:  # noqa: BLE001
                 logger.warning("load_prior_consecutive read failed for %s: %s", candidate, e)
                 return pl.DataFrame()
