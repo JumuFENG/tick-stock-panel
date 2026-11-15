@@ -97,6 +97,10 @@ class _IndexRepo:
     def get_index_instruments(self) -> pl.DataFrame:
         return pl.DataFrame({"symbol": ["000001.SH"], "name": ["上证指数"]})
 
+    def get_timeshare_batch(self, trade_date, symbols) -> pl.DataFrame:
+        # 指数分时优先源的分区读取入口; 本夹具无分时落盘 → 空 (走分钟K路径)
+        return pl.DataFrame()
+
 
 def _client(repo, capset: CapabilitySet | None = None) -> TestClient:
     app = FastAPI()

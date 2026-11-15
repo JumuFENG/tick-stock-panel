@@ -1,0 +1,217 @@
+"""分时数据 (当日价格 + 均价线) — 取数、落盘与读取的唯一入口。
+
+分时 ≠ 分钟K, 两者分开存:
+  - 分时价一分时一行(无 OHLC)、原始价、带 provider 均价;
+  - 分钟K 有 OHLC、可能经复权投影、被回测与缺口体检消费。
+混存会让缺口体检/复权投影误判分钟历史, 所以分时单列 `kline_timeshare` 分区。
+
+生命周期 (与产品约定一致):
+  - 只在需要画分时图时按需拉取, 且只拉最近交易日 (上游无历史分时);
+  - 历史日期只读本地已落盘分区, 缺失就返回空 (上层回落分钟K合成);
+  - 盘中拉到的部分分时逐日累积, 收盘后由盘后管道 `complete_day` 补完当日。
+
+失败语义: provider 不可用/请求失败只告警并返回已有本地数据, 不抛错 ——
+分时是图表的增强, 缺它时上层回落分钟K, 不能因此让请求 500。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timedelta
+
+import polars as pl
+
+from app.market_time import CN_TZ, cn_today, in_continuous_session
+from app.services import trading_day
+
+logger = logging.getLogger(__name__)
+
+# 分时分区目录名 (与 kline_minute 平级, 不挂 DuckDB 视图: 列形状不同, 不能当分钟K查)
+TIMESHARE_DIR = "kline_timeshare"
+# 连续竞价最后一分钟: 当日 15:00 之前落盘的分区都是「尚未走完」的当日快照
+_CLOSE_MINUTE = (15, 0)
+# provider 明确返回空时的负缓存, 避免分时图轮询把上游打穿 (pylone 无批量以外的节流)
+_EMPTY_TTL_S = 60.0
+_EMPTY_SEEN: dict[tuple[str, str, str], float] = {}
+
+
+def resolve_provider() -> tuple[object | None, str | None]:
+    """当前分时源: (provider 实例, 不可用原因)。
+
+    返回 (None, None) = 用户没有配置分时源 (TickFlow), 分时缺省不可用;
+    返回 (None, reason) = 配置了但源不可用/未声明 timeshare 数据集。
+    """
+    from app.data_providers import custom as custom_sources
+    from app.services import preferences
+
+    name = preferences.get_timeshare_data_provider()
+    if name == "tickflow":  # TickFlow 无分时端点
+        return None, None
+    try:
+        provider = custom_sources.get_provider(name)
+        datasets = provider.config.datasets
+    except Exception as e:  # noqa: BLE001
+        return None, str(e)
+    if "timeshare" not in datasets:
+        return None, f"provider {name} does not configure timeshare data"
+    return provider, None
+
+
+def latest_day(repo) -> date:
+    """最近有数据的交易日: 交易日看今天, 休市看本地指数日K的最近一天。
+
+    与 api/indices 的休市回退同口径 (同一只基准指数)。探测失败按今天处理 ——
+    上游只看最近交易日, 拿错一天也只会拿到同一份数据 (或空), 不致命。
+    """
+    today = cn_today()
+    if trading_day.is_trading_day() is not False:
+        return today
+    try:
+        df = repo.get_index_daily(
+            "000001.SH", today - timedelta(days=30), today, columns=["date"],
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.debug("分时最近交易日探测失败: %s", e)
+        return today
+    if df is not None and not df.is_empty() and "date" in df.columns:
+        return df["date"].max() or today
+    return today
+
+
+def add_ohlc_from_close(df: pl.DataFrame) -> pl.DataFrame:
+    """分时行补 OHLC 兼容字段 (open/high/low = close), 前端图表契约不变。
+
+    分钟K的行本就有四价, 原样返回; 分时无 OHLC, 补齐后是「平盘蜡烛」——
+    分时图的折线读 close, 均价线读 avg_price, 与分钟K渲染路径共用。
+    """
+    if df.is_empty() or "close" not in df.columns or "open" in df.columns:
+        return df
+    return df.with_columns(
+        pl.col("close").alias("open"),
+        pl.col("close").alias("high"),
+        pl.col("close").alias("low"),
+    )
+
+
+def read_day(repo, day: date, symbols: list[str]) -> pl.DataFrame:
+    """读本地某日分时 (无该日分区返回空帧)。"""
+    if not symbols:
+        return pl.DataFrame()
+    return repo.get_timeshare_batch(day, symbols)
+
+
+def _is_day_incomplete(day: date, df: pl.DataFrame) -> bool:
+    """当日分区是否还没走完 (未到 15:00, 或数据停在 15:00 之前)。"""
+    today = cn_today()
+    if day != today:
+        return False
+    now = datetime.now(CN_TZ)
+    if (now.hour, now.minute) < _CLOSE_MINUTE:
+        return True
+    if df.is_empty() or "datetime" not in df.columns:
+        return True
+    last = df["datetime"].max()
+    return isinstance(last, datetime) and (last.hour, last.minute) < _CLOSE_MINUTE
+
+
+def _fetch(symbols: list[str], asset_type: str) -> pl.DataFrame:
+    """按当前分时源拉取最近交易日分时 (不做本地/缓存判断), 失败返回空。"""
+    provider, reason = resolve_provider()
+    if provider is None:
+        if reason:
+            logger.warning("分时源不可用: %s", reason)
+        return pl.DataFrame()
+    codes = list(dict.fromkeys(s for s in symbols if s))
+    if not codes:
+        return pl.DataFrame()
+    try:
+        return provider.get_timeshare(codes, asset_type=asset_type)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("分时拉取失败 (%d 只): %s", len(codes), e)
+        return pl.DataFrame()
+
+
+def persist(repo, df: pl.DataFrame) -> int:
+    """分时落盘 (按 symbol+datetime 原子合并, 复用分钟K的写入实现)。"""
+    from app.services.kline_sync import _write_minute_partition
+
+    if df.is_empty():
+        return 0
+    return _write_minute_partition(df, repo.store.data_dir / TIMESHARE_DIR)
+
+
+def _mark_empty(day: date, symbols: list[str]) -> None:
+    now = datetime.now(CN_TZ).timestamp()
+    for symbol in symbols:
+        _EMPTY_SEEN[(symbol, day.isoformat(), "")] = now
+    while len(_EMPTY_SEEN) > 2000:
+        _EMPTY_SEEN.pop(min(_EMPTY_SEEN, key=lambda k: _EMPTY_SEEN[k]))
+
+
+def _recently_empty(day: date, symbol: str) -> bool:
+    stamp = _EMPTY_SEEN.get((symbol, day.isoformat(), ""))
+    return stamp is not None and (datetime.now(CN_TZ).timestamp() - stamp) < _EMPTY_TTL_S
+
+
+def _clear_empty(day: date, symbols: list[str]) -> None:
+    for symbol in symbols:
+        _EMPTY_SEEN.pop((symbol, day.isoformat(), ""), None)
+
+
+def ensure_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock") -> pl.DataFrame:
+    """取某日分时: 本地优先, 只有「最近交易日且当日还没走完」才向上游补拉并落盘。
+
+    历史日期一律只读本地 —— 上游没有历史分时接口, 请求只会白跑。
+    返回值恒为本地分区内容 (拉取失败时是已有部分/空帧)。
+    """
+    symbols = [s for s in dict.fromkeys(symbols) if s]
+    if not symbols:
+        return pl.DataFrame()
+
+    local = read_day(repo, day, symbols)
+    if day != latest_day(repo):
+        return local  # 历史日期: 不拉
+
+    pending = [s for s in symbols if not _recently_empty(day, s)]
+    if not pending:
+        return local
+    # 当日已有本地数据且未到收盘时, 逐轮覆盖式重拉(分时是累计序列, 拉全天后原子合并);
+    # 盘中任意轮次都不跳过, 保证「正在看的分时图」始终贴近最新。
+    fetched = _fetch(pending, asset_type)
+    if fetched.is_empty():
+        if in_continuous_session():
+            _mark_empty(day, pending)
+        return local
+    _clear_empty(day, pending)
+    persist(repo, fetched)
+    return read_day(repo, day, symbols)
+
+
+def complete_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock") -> int:
+    """收盘后补完当日分时 (盘后管道用): 拉一次批量并落盘, 返回落盘行数。
+
+    与 ensure_day 的区别: 不读本地、不看空缓存, 无条件拉一次 —— 收盘后上游
+    已定版, 这是「盘中只拉到一部分」的收尾。失败返回 0, 不抛错。
+    """
+    symbols = [s for s in dict.fromkeys(symbols) if s]
+    if not symbols:
+        return 0
+    fetched = _fetch(symbols, asset_type)
+    if fetched.is_empty():
+        return 0
+    _clear_empty(day, symbols)
+    return persist(repo, fetched)
+
+
+def pending_symbols(repo, day: date) -> list[str]:
+    """当日已落盘但不完整 (没走到 15:00) 的 symbol — 收盘后需要补完的分时。"""
+    try:
+        df = repo.get_timeshare_batch(day, [])
+    except Exception as e:  # noqa: BLE001
+        logger.debug("分时待补标的探测失败: %s", e)
+        return []
+    if df.is_empty() or "datetime" not in df.columns or "symbol" not in df.columns:
+        return []
+    last = df.group_by("symbol").agg(pl.col("datetime").max().alias("last"))
+    cutoff = datetime(day.year, day.month, day.day, *_CLOSE_MINUTE)
+    return sorted(last.filter(pl.col("last") < cutoff)["symbol"].to_list())

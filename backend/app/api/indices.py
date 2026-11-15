@@ -13,7 +13,8 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from app.data_providers.capability_set import Cap
 from app.indicators.pipeline import compute_enriched
 from app.market_time import cn_today
-from app.services import index_sync, kline_sync, preferences, trading_day  # noqa: F401
+from app.services import index_sync, kline_sync, preferences, timeshare, trading_day  # noqa: F401
+from app.services.timeshare import add_ohlc_from_close
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ router = APIRouter(prefix="/api/index", tags=["index"])
 # 指数分钟结果进程内缓存: 吸收板块切换卡片/指数页轮询与重挂载的重复请求
 _INDEX_MINUTE_CACHE_TTL = 10.0
 _INDEX_MINUTE_CACHE_MAX = 32
-_index_minute_cache: dict[tuple[str, str, str], tuple[float, pl.DataFrame]] = {}
+_index_minute_cache: dict[tuple[str, str, str, str], tuple[float, pl.DataFrame]] = {}
 _index_minute_cache_lock = threading.Lock()
 
 
@@ -105,14 +106,25 @@ def get_index_minute(
             "rows": [],
             "source": "future",
         }
-    cache_key = (symbol, day.isoformat(), kline_sync._selected_minute_provider_name())
+    # 优先当日分时 (带均价线, 上游指数分时可靠); 不可用/为空才回落分钟K合成。
+    # 分时源切换也要换缓存键, 否则切源后 10s 内仍返回旧源的行。
+    ts_provider, _ts_reason = timeshare.resolve_provider()
+    cache_key = (
+        symbol, day.isoformat(), kline_sync._selected_minute_provider_name(),
+        "timeshare" if ts_provider is not None else "minute",
+    )
     now = time.monotonic()
     with _index_minute_cache_lock:
         hit = _index_minute_cache.get(cache_key)
     if hit is not None and now - hit[0] < _INDEX_MINUTE_CACHE_TTL:
         df = hit[1]
     else:
-        df = kline_sync.fetch_minute_single(symbol, day, asset_type="index", capset=capset)
+        df = (
+            timeshare.ensure_day(repo, day, [symbol], asset_type="index")
+            if ts_provider is not None else pl.DataFrame()
+        )
+        if df.is_empty():
+            df = kline_sync.fetch_minute_single(symbol, day, asset_type="index", capset=capset)
         with _index_minute_cache_lock:
             _index_minute_cache[cache_key] = (time.monotonic(), df)
             while len(_index_minute_cache) > _INDEX_MINUTE_CACHE_MAX:
@@ -123,7 +135,7 @@ def get_index_minute(
         "name": info.get("name"),
         "index_info": info,
         "date": str(day),
-        "rows": df.to_dicts(),
+        "rows": add_ohlc_from_close(df).to_dicts(),
         "source": "live" if not df.is_empty() else "none",
     }
 

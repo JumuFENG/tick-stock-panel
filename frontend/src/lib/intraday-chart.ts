@@ -26,6 +26,10 @@ export function formatMinuteTime(datetime: string): string {
 }
 
 export function computeIntradayAverage(data: MinuteKlineRow[], assetType?: 'stock' | 'etf' | 'index'): (number | null)[] {
+  // 分时源自带的累计均价优先 (指数也有效: 上游给的是点位口径均价, 与成分股成交额无关)
+  if (data.some(row => typeof row.avg_price === 'number' && Number.isFinite(row.avg_price))) {
+    return data.map(row => (typeof row.avg_price === 'number' && Number.isFinite(row.avg_price) ? row.avg_price : null))
+  }
   // 指数成交额 / 成交股数是成分股价格口径，不能作为指数点位均线。
   if (assetType === 'index') return data.map(() => null)
   const result: (number | null)[] = []

@@ -142,6 +142,27 @@ export async function fetchMinuteBatchIncremental(
       data = mergeInto(data, resp.data ?? {})
     }
   }
+  // 分时优先: 当前可见标的补一次当日分时 (批量端点), 按 symbol 覆盖分钟K序列 —
+  // 分时行同样满足 MinuteKlineRow 形状, 且多带 avg_price (均价线用真实值)。
+  // 端点对无分时的标的省略键, 那些标的自动画分钟K; 失败只降级, 不影响分钟K。
+  const timeshare = await fetchTimesharePatch(symbols)
+  if (timeshare) data = { ...data, ...timeshare }
+
   for (const sym of symbols) _lastTouch.set(sym, (_touchSeq += 1))
   return { data: pruneMinuteCache(data, symbols, _lastTouch, MINUTE_CACHE_MAX_SYMBOLS) }
+}
+
+/** 当日分时批量补丁: 分时源未配置/请求失败返回 null (调用方保留分钟K序列)。 */
+async function fetchTimesharePatch(symbols: string[]): Promise<MinuteBatchData | null> {
+  if (!symbols.length) return null
+  try {
+    const resp = await api.timeshare(symbols)
+    const out: MinuteBatchData = {}
+    for (const [sym, rows] of Object.entries(resp.data ?? {})) {
+      if (rows.length) out[sym] = rows
+    }
+    return out
+  } catch {
+    return null
+  }
 }

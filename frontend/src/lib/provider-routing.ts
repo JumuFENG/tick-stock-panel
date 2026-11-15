@@ -5,6 +5,8 @@ export const DEFAULT_ROUTING: Record<ProviderField, string> = {
   daily_data_provider: 'tickflow',
   adj_factor_provider: 'tickflow',
   minute_data_provider: 'tickflow',
+  // 分时只有插件提供 (TickFlow 无端点), 默认 pylone — 与后端注册表 default 一致
+  timeshare_data_provider: 'pylone',
   full_minute_data_provider: 'tickflow',
   depth5_data_provider: 'tickflow',
   realtime_data_provider: 'tickflow',

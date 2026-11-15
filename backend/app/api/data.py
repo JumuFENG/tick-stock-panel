@@ -564,6 +564,7 @@ def _compute_storage(data_dir: Path) -> dict:
         "etf_instruments": data_dir / "instruments_etf",
         "etf_adj_factor": data_dir / "adj_factor_etf",
         "minute": data_dir / "kline_minute",
+        "timeshare": data_dir / "kline_timeshare",
         "adj_factor": data_dir / "adj_factor",
         "instruments": data_dir / "instruments",
         "ext_data": data_dir / "ext_data",
@@ -726,6 +727,7 @@ def _clear_data_impl(request: Request):
     for sub in (
         "kline_daily", "kline_daily_enriched", "kline_index_daily", "kline_index_enriched",
         "kline_etf_daily", "kline_etf_enriched", "kline_etf_minute", "kline_minute",
+        "kline_timeshare",
         "adj_factor", "adj_factor_etf", "instruments", "instruments_index", "instruments_etf", "pools", "financials",
         "backtest_results", "screener_results", "ai_cache",
     ):
@@ -843,6 +845,14 @@ _TABLE_FIELD_DESC: dict[str, dict[str, str]] = {
         "close": "收盘价",
         "volume": "成交量",
         "amount": "成交额",
+    },
+    "kline_timeshare": {
+        "symbol": "股票代码",
+        "datetime": "分时时间戳",
+        "close": "分时价(原始价, 无 OHLC)",
+        "volume": "成交量(手)",
+        "amount": "成交额(元; 指数为点位×成交量伪值, 不得当成交额用)",
+        "avg_price": "累计成交均价(仅信 provider, 不可由 amount/volume 合成)",
     },
     "adj_factor": {
         "symbol": "股票代码",

@@ -918,6 +918,7 @@ export function Data() {
                 { label: '除权因子', files: storage?.adj_factor_files,  size: storage?.adj_factor_size_mb },
                 { label: 'Enriched', files: storage?.enriched_files,    size: storage?.enriched_size_mb },
                 { label: '分钟 K',   files: storage?.minute_files,      size: storage?.minute_size_mb },
+                { label: '分时',     files: storage?.timeshare_files,   size: storage?.timeshare_size_mb },
                 { label: '财务数据', files: storage?.financials_files,   size: storage?.financials_size_mb },
               ].map((item) => (
                 <div key={item.label} className="flex items-center justify-between text-[11px]">

@@ -3,11 +3,15 @@
 方法签名对齐 custom.GenericHTTPProvider(service 分流点按这套签名调用),
 注入 custom loader 注册表后各 service 无需改动即可路由到本 provider。
 
-声明 `daily` / `minute` / `realtime` / `depth5`: klines 与 quotes 都支持逗号批量
-code, 全市场一轮 = 几十个请求(约 10s)。声明 `minute` 但**不声明**
-`full_minute`: 上游 1 分钟是逐票读取(无全市场端点), 顶不住 minute_refresh 的全市场
-修复轮; 盘中分时按可见标的走 `/api/kline/minute-batch` 按需拉取。没有除权因子,
-`adj_factor` 回退 TickFlow。tlines 恒空。
+声明 `daily` / `minute` / `timeshare` / `realtime` / `depth5`: klines / tlines /
+quotes 都支持逗号批量 code, 全市场一轮 = 几十个请求(约 10s)。声明 `minute` 但
+**不声明** `full_minute`: 上游 1 分钟是逐票读取(无全市场端点), 顶不住
+minute_refresh 的全市场修复轮; 盘中分时按可见标的走 `/api/kline/minute-batch`
+按需拉取。没有除权因子, `adj_factor` 回退 TickFlow。
+
+`timeshare` = 当日分时(tlines): 每交易日一根/分钟, 列序是
+[时间, 分时价, 成交量(股), 成交额(元), 均价]; 只覆盖最近交易日(无日期参数),
+价格是原始价, 所以只走独立分区 `kline_timeshare`, 不混入分钟K。
 
 口径(CONTRIBUTING §3.1, 均按实测 amount÷volume 反算, 不可凭字段名推断):
   - 日K数组列序是 [date, open, close, high, low, volume, amount, ...], 不是 OHLC;
@@ -44,7 +48,7 @@ from app.plugins.pylone.client import PyloneClient, PyloneError, base_url
 
 logger = logging.getLogger(__name__)
 
-_DATASETS = ("daily", "minute", "realtime", "depth5")
+_DATASETS = ("daily", "minute", "timeshare", "realtime", "depth5")
 # K线/实时快照单请求批大小; 也决定首次同步每个日期分区留下的 part 文件数,
 # 下一次同步会合并成单个 part.parquet。
 # 实时不放大批: stockrt 一次 quotes 调用按上游 60 只并发分组, 600 只/批 = 10 组,
@@ -59,6 +63,12 @@ _MINUTE_SCHEMA = {
     "symbol": pl.String, "datetime": pl.Datetime("us"),
     "open": pl.Float64, "high": pl.Float64, "low": pl.Float64, "close": pl.Float64,
     "volume": pl.Float64, "amount": pl.Float64,
+}
+
+# 分时不伪造 OHLC (一分时价一行), 均价由上游给出 (指数成交额是点位×量伪值, 禁止合成)
+_TIMESHARE_SCHEMA = {
+    "symbol": pl.String, "datetime": pl.Datetime("us"),
+    "close": pl.Float64, "volume": pl.Float64, "amount": pl.Float64, "avg_price": pl.Float64,
 }
 
 # 内部符号 600519.SH <-> pylone sh600519
@@ -148,6 +158,29 @@ def _minute_row(
         "close": _to_float(bar[2]),
         "volume": math.floor(volume / 100.0) if volume is not None else None,
         "amount": _to_float(bar[6]),
+    }
+
+
+def _timeshare_row(symbol: str, bar: list) -> dict | None:
+    """分时位置数组 → 内部行。列序见模块 docstring; volume 股 → 手, amount 元。
+
+    分时价即该分钟成交价(无 OHLC), 均价直接用上游值 —— 指数 amount 是
+    「点位×成交量」伪值, 任何 amount/volume 合成都是错的。
+    """
+    if len(bar) < 5:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(bar[0]))
+    except ValueError:
+        return None
+    volume = _to_float(bar[2])
+    return {
+        "symbol": symbol,
+        "datetime": stamp,
+        "close": _to_float(bar[1]),
+        "volume": math.floor(volume / 100.0) if volume is not None else None,
+        "amount": _to_float(bar[3]),
+        "avg_price": _to_float(bar[4]),
     }
 
 
@@ -376,6 +409,44 @@ class PyloneProvider:
                 frames.append(pl.DataFrame(rows, schema=_MINUTE_SCHEMA))
         return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame(schema=_MINUTE_SCHEMA)
 
+    def get_timeshare(
+        self,
+        symbols: list[str],
+        asset_type: str = "stock",  # 上游同一端点覆盖股票/ETF/指数/北证
+    ) -> pl.DataFrame:
+        """当日分时 → 内部契约(symbol/datetime 北京墙钟 naive/close/volume 手/amount/avg_price)。
+
+        按 100 只批量; 上游无日期参数, 恒为最近交易日。任一批失败跳过该批
+        (不跨源补数据), 全部失败返回空帧。
+        """
+        if not symbols:
+            return pl.DataFrame(schema=_TIMESHARE_SCHEMA)
+        total = (len(symbols) + _BATCH - 1) // _BATCH
+        frames: list[pl.DataFrame] = []
+        for index in range(0, len(symbols), _BATCH):
+            batch = symbols[index:index + _BATCH]
+            # 按请求的 code 回填 symbol: 响应 key 是上游回显的原样字符串,
+            # 靠前缀反推不如直接查本地映射可靠(无数据的 code 会被上游省略)。
+            code_map = {_pylone_code(s): s for s in batch}
+            try:
+                data = self._get_client().tlines(list(code_map))
+            except PyloneError as e:
+                logger.warning("pylone 分时批次失败(第 %d 批): %s", index // _BATCH + 1, e)
+                continue
+            rows = [
+                row
+                for code, bars in data.items()
+                for bar in bars
+                if (symbol := code_map.get(code)) is not None
+                if (row := _timeshare_row(symbol, bar)) is not None
+            ]
+            if rows:
+                frames.append(pl.DataFrame(rows, schema=_TIMESHARE_SCHEMA))
+        if not frames:
+            return pl.DataFrame(schema=_TIMESHARE_SCHEMA)
+        logger.info("pylone 分时拉取完成: %d 只 / %d 请求", len(symbols), total)
+        return pl.concat(frames, how="diagonal_relaxed")
+
     def get_realtime(self) -> list[dict]:
         """全市场实时快照 → 内部 realtime records。失败软返回空列表(不阻断轮询)。
 
@@ -452,11 +523,13 @@ class PyloneProvider:
     # ---- 设置页试拉 ----
     def test_dataset(self, dataset: str, symbols: list[str] | None = None) -> dict:
         syms = (symbols or [])[:3] or ["600519.SH"]
-        if dataset in ("daily", "minute"):
+        if dataset in ("daily", "minute", "timeshare"):
             df = (
                 self.get_daily(syms, datetime.now() - timedelta(days=30), datetime.now())
                 if dataset == "daily"
                 else self.get_minute(syms, None, None, asset_type="stock", freq="1m")
+                if dataset == "minute"
+                else self.get_timeshare(syms)
             )
             preview = df.head(5).to_dicts()
             for row in preview:  # date/datetime → ISO 字符串, 保证 JSON 可序列化

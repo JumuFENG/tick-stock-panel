@@ -486,6 +486,11 @@ def get_full_minute_data_provider() -> str:
     return _validated_provider(provider, "full_minute_data_provider")
 
 
+def get_timeshare_data_provider() -> str:
+    provider = str(load().get("timeshare_data_provider", "pylone") or "pylone").lower()
+    return _validated_provider(provider, "timeshare_data_provider")
+
+
 def get_depth5_data_provider() -> str:
     provider = str(load().get("depth5_data_provider", "tickflow") or "tickflow").lower()
     return _validated_provider(provider, "depth5_data_provider")

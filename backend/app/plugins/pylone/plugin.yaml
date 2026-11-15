@@ -7,11 +7,12 @@ display_name: "pylone (本地)"
 runtime: none
 entry: app.plugins.pylone.provider:PyloneProvider
 check: app.plugins.pylone.provider:availability
-datasets: [daily, minute, realtime, depth5]
-description: "本地 pylone FastAPI 行情服务: 批量原始价日K(股票/ETF/指数, 全历史) + 1 分钟K(约 2 个交易日) + 全市场实时快照(含买卖五档)。无除权因子、不接入全量分钟, 这些数据集自动回退 TickFlow。"
+datasets: [daily, minute, timeshare, realtime, depth5]
+description: "本地 pylone FastAPI 行情服务: 批量原始价日K(股票/ETF/指数, 全历史) + 1 分钟K(约 2 个交易日) + 当日分时(含均价线) + 全市场实时快照(含买卖五档)。无除权因子、不接入全量分钟, 这些数据集自动回退 TickFlow。"
 usage_notes:
-  - "日K/分钟K/快照/五档: 上游 code 逗号批量, 单请求上限 100 只, 插件自动分片"
+  - "日K/分钟K/分时/快照/五档: 上游 code 逗号批量, 单请求上限 100 只, 插件自动分片"
   - "1 分钟K只有最近约 2 个交易日(上游仅保留尾部根数), 更早的分钟历史拉不到"
+  - "分时只有最近交易日(上游无日期参数、不提供历史分时), 逐日落盘后可回看"
   - "首次全历史同步(约 7600 只)在分钟量级; 实时轮询一轮几十个请求"
   - "不声明 full_minute: 上游无全市场分钟端点, 盘中分时按可见标的按需拉取"
   - "除权因子: 上游无对应端点, 自动回退 TickFlow"

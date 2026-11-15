@@ -299,13 +299,14 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
 
   // 价格区间: close + 昨收 + 均线 全部纳入, 确保都在可视范围
   let hi = -Infinity, lo = Infinity
-  // 累计均价 (分时均线的近似: close 的累计平均)
+  // 分时均线: 分时源带 avg_price 时直接用 (真实累计成交均价), 否则用 close 累计均值近似
   const avgLine: number[] = []
   let cumSum = 0
   for (let i = 0; i < n; i++) {
     const c = rows[i].close
+    const provided = rows[i].avg_price
     cumSum += c
-    const avg = cumSum / (i + 1)
+    const avg = typeof provided === 'number' && Number.isFinite(provided) ? provided : cumSum / (i + 1)
     avgLine.push(avg)
     if (c > hi) hi = c
     if (c < lo) lo = c

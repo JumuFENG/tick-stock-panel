@@ -1,0 +1,165 @@
+"""分时服务 (services/timeshare) 契约测试。
+
+分时的三条硬约束: 只拉最近交易日 (历史日期不打上游)、按 (symbol, datetime)
+幂等合并、上游失败降级为「已有本地数据/空」而不是抛错。
+"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import patch
+
+import polars as pl
+import pytest
+
+from app.services import timeshare
+
+
+class _FakeRepo:
+    """只实现分时需要的两个入口 (store.data_dir + get_timeshare_batch)。"""
+
+    def __init__(self, data_dir: Path):
+        self.store = type("_Store", (), {"data_dir": data_dir})()
+
+    def get_timeshare_batch(self, day: date, symbols: list[str]) -> pl.DataFrame:
+        part = self.store.data_dir / timeshare.TIMESHARE_DIR / f"date={day.isoformat()}" / "part.parquet"
+        if not part.exists():
+            return pl.DataFrame()
+        lf = pl.scan_parquet(str(part))
+        if symbols:
+            lf = lf.filter(pl.col("symbol").is_in(symbols))
+        return lf.collect().sort(["symbol", "datetime"])
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return _FakeRepo(tmp_path)
+
+
+def _df(symbol: str, closes: list[tuple[str, float]]) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "symbol": [symbol] * len(closes),
+            "datetime": [datetime.fromisoformat(t) for t, _ in closes],
+            "close": [c for _, c in closes],
+            "volume": [100.0] * len(closes),
+            "amount": [1.0e5] * len(closes),
+            "avg_price": [c for _, c in closes],
+        },
+    )
+
+
+def test_persist_and_read_roundtrip(repo):
+    day = date(2026, 11, 13)
+    df = _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 09:32", 10.5)])
+    assert timeshare.persist(repo, df) == 2
+    out = timeshare.read_day(repo, day, ["600519.SH"])
+    assert out.height == 2
+    assert out["close"].to_list() == [10.0, 10.5]
+    # 有 OHLC 兼容补列, 但存储不落 OHLC
+    assert "open" not in out.columns
+    assert timeshare.add_ohlc_from_close(out).row(0, named=True)["high"] == 10.0
+
+
+def test_persist_is_idempotent_and_upserts(repo):
+    day = date(2026, 11, 13)
+    timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0)]))
+    timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 11.0), ("2026-11-13 09:32", 12.0)]))
+    out = timeshare.read_day(repo, day, ["600519.SH"])
+    assert out.height == 2  # 同键覆盖, 不重复追加
+    assert out["close"].to_list() == [11.0, 12.0]
+
+
+def test_history_day_never_hits_provider(repo):
+    """上游没有历史分时接口: 历史日期只读本地。"""
+    day = date(2026, 9, 1)
+    with patch.object(timeshare, "_fetch") as fetch, \
+         patch.object(timeshare, "latest_day", return_value=date(2026, 11, 13)):
+        out = timeshare.ensure_day(repo, day, ["600519.SH"])
+    fetch.assert_not_called()
+    assert out.is_empty()
+
+
+def test_today_fetches_persists_and_refetches_until_close(repo):
+    """当日未收盘: 每轮重拉全量并原子合并 (分时是累计序列)。"""
+    today = date(2026, 11, 13)
+    partial = _df("600519.SH", [("2026-11-13 09:31", 10.0)])
+    full = _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 09:32", 10.5)])
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "_fetch", side_effect=[partial, full]) as fetch:
+        first = timeshare.ensure_day(repo, today, ["600519.SH"])
+        second = timeshare.ensure_day(repo, today, ["600519.SH"])
+    assert fetch.call_count == 2
+    assert first.height == 1
+    assert second.height == 2
+    assert timeshare.read_day(repo, today, ["600519.SH"]).height == 2
+
+
+def test_fetch_failure_falls_back_to_local(repo):
+    today = date(2026, 11, 13)
+    timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0)]))
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "_fetch", return_value=pl.DataFrame()):
+        out = timeshare.ensure_day(repo, today, ["600519.SH"])
+    assert out.height == 1  # 拉到空不报错, 回落到已有本地数据
+
+
+def test_empty_result_negative_cached_within_ttl(repo):
+    """上游明确返回空时短时负缓存, 避免分时图轮询把上游打穿。"""
+    today = date(2026, 11, 13)
+    timeshare._EMPTY_SEEN.clear()
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "_fetch", return_value=pl.DataFrame()) as fetch, \
+         patch.object(timeshare, "in_continuous_session", return_value=True):
+        timeshare.ensure_day(repo, today, ["600519.SH"])
+        timeshare.ensure_day(repo, today, ["600519.SH"])
+    assert fetch.call_count == 1
+    timeshare._EMPTY_SEEN.clear()
+
+
+def test_complete_day_unconditional_and_counts_rows(repo):
+    """收盘后补完: 不看空缓存、不读本地, 无条件拉一次。"""
+    today = date(2026, 11, 13)
+    full = _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 15:00", 11.0)])
+    with patch.object(timeshare, "_fetch", return_value=full) as fetch:
+        assert timeshare.complete_day(repo, today, ["600519.SH"]) == 2
+        assert timeshare.complete_day(repo, today, ["600519.SH"]) == 2
+    assert fetch.call_count == 2
+    assert timeshare.read_day(repo, today, ["600519.SH"]).height == 2
+
+
+def test_pending_symbols_lists_unfinished_only(repo):
+    day = date(2026, 11, 13)
+    timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0)]))
+    timeshare.persist(repo, _df("000001.SH", [("2026-11-13 15:00", 3000.0)]))
+    assert timeshare.pending_symbols(repo, day) == ["600519.SH"]
+
+
+def test_resolve_provider_requires_timeshare_dataset(monkeypatch):
+    from app.services import preferences
+
+    monkeypatch.setattr(preferences, "get_timeshare_data_provider", lambda: "tickflow")
+    assert timeshare.resolve_provider() == (None, None)
+
+    class _Provider:
+        config = type("_C", (), {"datasets": {"daily"}})()
+
+    from app.data_providers import custom as custom_sources
+
+    monkeypatch.setattr(preferences, "get_timeshare_data_provider", lambda: "demo")
+    monkeypatch.setattr(custom_sources, "get_provider", lambda name: _Provider())
+    provider, reason = timeshare.resolve_provider()
+    assert provider is None
+    assert "timeshare" in reason
+
+
+def test_latest_day_falls_back_to_local_index_daily(monkeypatch):
+    today = date(2026, 11, 15)
+
+    class _Repo:
+        def get_index_daily(self, symbol, start, end, columns=None):
+            return pl.DataFrame({"date": [date(2026, 11, 13)]})
+
+    monkeypatch.setattr(timeshare, "cn_today", lambda: today)
+    monkeypatch.setattr(timeshare.trading_day, "is_trading_day", lambda now=None: False)
+    assert timeshare.latest_day(_Repo()) == date(2026, 11, 13)

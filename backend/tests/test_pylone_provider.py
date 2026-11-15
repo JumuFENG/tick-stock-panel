@@ -23,8 +23,10 @@ class _FakeClient:
         quotes: dict[str, dict] | None = None,
         quit_codes: set[str] | None = None,
         error: Exception | None = None,
+        timeshare: dict[str, list[list]] | None = None,
     ):
         self.bars = bars or {}
+        self.timeshare = timeshare or {}
         self.kinds = kinds or {}
         self.quote_rows = quotes or {}
         self.quit_codes = quit_codes or set()
@@ -59,6 +61,12 @@ class _FakeClient:
         if self.error:
             raise self.error
         return {c: self.quote_rows[c] for c in codes if c in self.quote_rows}
+
+    def tlines(self, codes: list[str]) -> dict[str, list[list]]:
+        self.calls.append((list(codes), None, None))
+        if self.error:
+            raise self.error
+        return {c: self.timeshare[c] for c in codes if c in self.timeshare}
 
 
 def _provider(client: _FakeClient) -> PyloneProvider:
@@ -304,6 +312,62 @@ def test_depth_units_and_empty_depth_skipped():
     assert entry["bid_volumes"] == [100, 200, 300, 400, 500]  # 股 → 手
     assert entry["ask_volumes"] == [200, 400, 600, 800, 1000]
     assert entry["timestamp"] == int(datetime(2026, 10, 30, 15, 0, tzinfo=CN_TZ).timestamp() * 1000)
+
+
+def test_timeshare_column_order_units_and_batching():
+    ts = {
+        "sh600519": [
+            ["2026-11-13 09:31", 1397.51, 8_640_000, 1.20788524e8, 1398.0153],
+            ["2026-11-13 15:00", 1400.0, 1_000_000, 1.4e7, 1399.0],
+        ],
+        "sh510300": [["2026-11-13 09:31", 4.121, 12_607_500, 5.1976855e7, 4.122693]],
+    }
+    client = _FakeClient(kinds={"sh600519": "ABStock", "sh510300": "ETF"}, timeshare=ts)
+    df = _provider(client).get_timeshare(["600519.SH", "510300.SH"])
+
+    # 一个批量请求覆盖两只, 不是逐标的
+    assert client.calls == [(["sh600519", "sh510300"], None, None)]
+    assert df.columns == ["symbol", "datetime", "close", "volume", "amount", "avg_price"]
+    assert df.height == 3
+    stock = df.filter(df["symbol"] == "600519.SH").row(0, named=True)
+    # 分时价即 close (无 OHLC 列), volume 股 → 手不按资产类型分支
+    assert stock["close"] == 1397.51
+    assert stock["volume"] == 86_400
+    assert stock["amount"] == 1.20788524e8
+    assert stock["avg_price"] == 1398.0153
+    assert "open" not in df.columns
+
+
+def test_timeshare_batches_and_tolerates_bad_rows():
+    codes = [f"{600000 + i}.SH" for i in range(101)]
+    ts = {f"sh{600000 + i}": [["2026-11-13 09:31", 1.0, 10_000, 1.0e4, 1.0]] for i in range(101)}
+    ts["sh600000"].append(["bad-time", 1.0, 1, 1, 1.0])  # 时间无法解析 → 丢行不报错
+    ts["sh600000"].append(["2026-11-13 09:32"])  # 列不足 → 丢行
+    client = _FakeClient(kinds={c: "ABStock" for c in ts}, timeshare=ts)
+    df = _provider(client).get_timeshare(codes)
+
+    assert [len(call[0]) for call in client.calls] == [100, 1]
+    assert df.height == 101
+    assert df.filter(df["symbol"] == "600000.SH").height == 1
+
+
+def test_timeshare_batch_failure_returns_empty():
+    client = _FakeClient(timeshare={"sh600519": [["2026-11-13 09:31", 1.0, 10_000, 1.0e4, 1.0]]},
+                        error=PyloneError("boom"))
+    df = _provider(client).get_timeshare(["600519.SH"])
+    assert df.is_empty()
+    assert df.columns == ["symbol", "datetime", "close", "volume", "amount", "avg_price"]
+
+
+def test_timeshare_declares_dataset_and_previews():
+    assert "timeshare" in pp._DATASETS
+    client = _FakeClient(timeshare={"sh600519": [
+        ["2026-11-13 09:31", 1397.51, 8_640_000, 1.2e8, 1398.0],
+    ]})
+    preview = _provider(client).test_dataset("timeshare", ["600519.SH"])
+    assert preview["rows"] == 1
+    assert preview["preview"][0]["datetime"] == "2026-11-13T09:31:00"
+    assert preview["preview"][0]["avg_price"] == 1398.0
 
 
 def test_test_dataset_previews():

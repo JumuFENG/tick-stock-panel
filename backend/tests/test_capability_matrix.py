@@ -17,6 +17,7 @@ DEFAULT_CURRENT = {
     "daily_data_provider": "tickflow",
     "adj_factor_provider": "tickflow",
     "minute_data_provider": "tickflow",
+    "timeshare_data_provider": "tickflow",
     "full_minute_data_provider": "tickflow",
     "depth5_data_provider": "tickflow",
     "realtime_data_provider": "tickflow",
@@ -40,14 +41,21 @@ def test_registry_covers_all_routing_fields():
     assert sorted(routable) == sorted(DEFAULT_CURRENT)
     assert len(set(routable)) == len(routable)
     assert {c["id"] for c in CAPABILITY_REGISTRY} == {
-        "realtime", "daily", "minute", "full_minute", "depth5", "adj_factor", "financial",
+        "realtime", "daily", "minute", "timeshare", "full_minute", "depth5",
+        "adj_factor", "financial",
     }
     full_minute = next(c for c in CAPABILITY_REGISTRY if c["id"] == "full_minute")
     assert full_minute["field"] == "full_minute_data_provider"
     assert full_minute["tf_tier"] == "expert"
+    timeshare = next(c for c in CAPABILITY_REGISTRY if c["id"] == "timeshare")
+    # TickFlow 无分时端点: tf_tier=None 表示只由插件提供 (恒不进 TickFlow 候选);
+    # 默认源是 pylone, 与其它能力的 tickflow 默认不同
+    assert timeshare["tf_tier"] is None
+    assert timeshare["default"] == "pylone"
     for cap in CAPABILITY_REGISTRY:
-        assert cap["default"] == "tickflow"
-        assert cap["tf_tier"] in ("none", "starter", "pro", "expert")
+        if cap["id"] != "timeshare":
+            assert cap["default"] == "tickflow"
+            assert cap["tf_tier"] in ("none", "starter", "pro", "expert")
         assert "follow" not in cap
 
 
@@ -56,8 +64,10 @@ def test_matrix_without_third_party_sources(monkeypatch):
     _fake_sources(monkeypatch, [])
     matrix = build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert")
     assert matrix["tickflow_tier"] == "expert"
-    assert len(matrix["capabilities"]) == 7
+    assert len(matrix["capabilities"]) == 8
     for cap in matrix["capabilities"]:
+        if cap["id"] == "timeshare":
+            continue  # TickFlow 不提供分时, 单独用例覆盖
         names = [c["name"] for c in cap["candidates"]]
         assert names == ["tickflow"]
         assert cap["candidates"][0]["kind"] == "builtin"
@@ -285,6 +295,7 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
         "realtime_data_provider": "rt-src",
         "daily_data_provider": "daily-src",
         "minute_data_provider": "min-src",
+        "timeshare_data_provider": "ts-src",
         "full_minute_data_provider": "fm-src",
         "depth5_data_provider": "d5-src",
         "adj_factor_provider": "adj-src",
@@ -294,6 +305,7 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
         "realtime_data_provider": "get_realtime_data_provider",
         "daily_data_provider": "get_daily_data_provider",
         "minute_data_provider": "get_minute_data_provider",
+        "timeshare_data_provider": "get_timeshare_data_provider",
         "full_minute_data_provider": "get_full_minute_data_provider",
         "depth5_data_provider": "get_depth5_data_provider",
         "adj_factor_provider": "get_adj_factor_provider",
@@ -316,6 +328,35 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
     assert routable_fields == set(getter_values)
     # 注入完整: 每个路由字段都来自对应 getter, 不允许缺键 (缺键会在构建侧静默回退默认)
     assert captured["current"] == getter_values
+
+
+def test_timeshare_card_is_plugin_only_and_next_to_minute(monkeypatch):
+    """分时能力: 紧跟分钟K、TickFlow 恒无候选、pylone 可用时 usable=True。"""
+    _fake_sources(
+        monkeypatch,
+        [{"name": "pylone", "display_name": "pylone (本地)", "datasets": ["minute", "timeshare"],
+          "available": True, "status": "ok"}],
+    )
+    caps = _by_id(build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert"))
+    ids = [c["id"] for c in build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert")["capabilities"]]
+    assert ids.index("timeshare") == ids.index("minute") + 1
+
+    ts = caps["timeshare"]
+    # 档位再高也不进 TickFlow 候选 (结构性不提供), 也不该被标成「档位不足」
+    assert ts["tf_available"] is False
+    assert [c["name"] for c in ts["candidates"]] == ["pylone"]
+    assert ts["usable"] is False  # 默认 pylone, 未选 pylone 时不可用
+    assert caps["minute"]["tf_available"] is True  # 其它能力不受影响
+
+    _fake_sources(
+        monkeypatch,
+        [{"name": "pylone", "display_name": "pylone (本地)", "datasets": ["timeshare"],
+          "available": False, "status": "服务未启动"}],
+    )
+    ts = _by_id(build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert"))["timeshare"]
+    assert ts["candidates"] == []
+    assert ts["pending"][0]["note"] == "服务未启动"
+    assert ts["usable"] is False
 
 
 def test_api_endpoint_full_minute_usable_follows_preference(monkeypatch):

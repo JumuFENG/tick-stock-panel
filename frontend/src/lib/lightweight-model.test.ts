@@ -14,6 +14,19 @@ it('never turns aggregate index turnover into a fictitious index-point average',
   }
 })
 
+it('uses provider avg_price as the average line, including for indexes', () => {
+  const row = { datetime: '2026-11-13 09:31:00', open: 3659.712, high: 3659.712, low: 3659.712,
+    close: 3659.712, volume: 211376, amount: 77381783068, avg_price: 3660.85 }
+  const sessions = [{ date: '2026-11-13', prev_close: 3660.0, rows: [row] }]
+  const index = buildIntradayModel(sessions, true, 'index')
+  // 分时源自带点位均价 → 指数也画均价线 (不再被 assetType==='index' 一刀切掉)
+  expect(index.latest?.average).toBeCloseTo(3660.85)
+  expect(index.series.some(series => series.id.includes(':average:'))).toBe(true)
+  // 均价优先于 amount/volume 合成 (后者会算出 366 万级伪值)
+  const stock = buildIntradayModel(sessions, true, 'stock')
+  expect(stock.latest?.average).toBeCloseTo(3660.85)
+})
+
 it('minute canvas keys preserve Beijing wall clock independently of the host timezone', () => {
   expect(timeKey(minuteTime('2026-11-05 09:30:00'))).toBe('2026-11-05 09:30')
   expect(minuteTime('2026-11-05T09:30:00')).toBe(Date.UTC(2026, 10, 5, 9, 30) / 1000)

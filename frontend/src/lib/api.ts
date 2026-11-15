@@ -283,6 +283,8 @@ export interface MinuteKlineRow {
   close: number
   volume: number
   amount: number | null
+  /** 分时行的累计均价 (分钟K源没有该字段); 指数均价只信 provider, 不由 amount/volume 合成 */
+  avg_price?: number | null
 }
 
 export interface MinuteKlineSession {
@@ -2303,6 +2305,7 @@ export type ProviderField =
   | 'daily_data_provider'
   | 'adj_factor_provider'
   | 'minute_data_provider'
+  | 'timeshare_data_provider'
   | 'full_minute_data_provider'
   | 'depth5_data_provider'
   | 'realtime_data_provider'
@@ -2543,6 +2546,8 @@ export interface Preferences {
   daily_data_provider?: string
   adj_factor_provider?: string
   minute_data_provider?: string
+  /** 当日分时 (分时图优先源, 带均价线) 生效源; 默认 pylone, TickFlow 无此能力 */
+  timeshare_data_provider?: string
   /** 全量分钟 (盘中全市场分钟落盘) 生效源; 默认 tickflow (需 Expert 档) */
   full_minute_data_provider?: string
   /** 分钟源 1 分钟历史深度(交易日); null/缺省 = 深历史 (如 tickflow)。分时档位据此收窄 */
@@ -3653,6 +3658,18 @@ export const api = {
       `/api/kline/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}${live ? '&live=1' : ''}`,
       signal ? { signal } : undefined,
     ),
+  /** 批量当日分时 (分时图优先源); data 缺某个 symbol = 该源没有它的分时, 调用方回落分钟K */
+  timeshare: (symbols: string[], date?: string) =>
+    request<{
+      data: Record<string, MinuteKlineRow[]>
+      date: string | null
+      source?: 'timeshare' | 'empty'
+      prev_close?: number | null
+    }>('/api/kline/timeshare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbols, date }),
+    }),
   klineMinuteRange: (symbol: string, days = 10, signal?: AbortSignal) =>
     request<{
       symbol: string
@@ -5604,6 +5621,8 @@ export interface DataStatus {
     etf_adj_factor_size_mb?: number
     minute_files: number
     minute_size_mb: number
+    timeshare_files?: number
+    timeshare_size_mb?: number
     adj_factor_files: number
     adj_factor_size_mb: number
     instruments_files: number

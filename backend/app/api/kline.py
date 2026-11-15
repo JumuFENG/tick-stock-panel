@@ -26,7 +26,7 @@ from app.price_limits import (
     parse_listing_date,
     price_limit_pct,
 )
-from app.services import kline_sync, minute_adjust, minute_gaps, trading_day
+from app.services import kline_sync, minute_adjust, minute_gaps, timeshare, trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -1103,6 +1103,56 @@ def get_minute_batch(request: Request, body: dict):
     return _gzip_raw(
         request,
         _batch_frames_json(result, "datetime", "%Y-%m-%dT%H:%M:%S", extra),
+        pref_key="minute_batch_compress",
+    )
+
+
+@router.post("/timeshare")
+def get_timeshare(request: Request, body: dict):
+    """批量获取多只标的的当日分时 (分时图优先源, 无分时则前端回落分钟K)。
+
+    - 当日: 本地优先, 未收盘则向上游补拉并落盘 (逐轮覆盖式合并);
+    - 历史日期: 只读本地已落盘分区, 没有就返回空 (上游无历史分时接口);
+    - 上游不可用/失败: 返回已有本地数据, 空帧也不报错。
+
+    行形状 = 分时行 (symbol/datetime/close/volume/amount/avg_price) + 兼容字段
+    open/high/low (= close): 前端图表复用分钟K的渲染契约, 不改数据结构。
+    """
+    repo = request.app.state.repo
+    symbols: list[str] = [str(s) for s in (body.get("symbols") or []) if s]
+    if not symbols:
+        return {"date": None, "data": {}, "source": "empty"}
+
+    import polars as pl
+
+    _reject_over_limit(symbols, "minute")
+    day_str = body.get("date")
+    day = date.fromisoformat(str(day_str)) if day_str else timeshare.latest_day(repo)
+    # 分时按标的资产类型无关地统一路由 (上游同一端点覆盖股票/ETF/指数),
+    # 但落盘仍是逐 symbol 累加: asset_type 只影响 provider 侧参数, 这里取主类型
+    asset_type = "etf" if all(repo.resolve_asset_type(s) == "etf" for s in symbols) else "stock"
+    provider, _reason = timeshare.resolve_provider()
+    df = (
+        timeshare.ensure_day(repo, day, symbols, asset_type=asset_type)
+        if provider is not None else pl.DataFrame()
+    )
+
+    prev_closes = _get_previous_closes(repo, symbols[0], [day], asset_type) if len(symbols) == 1 else {}
+    with_ohlc = timeshare.add_ohlc_from_close(df)
+    result: dict[str, pl.DataFrame] = {}
+    if not with_ohlc.is_empty() and "symbol" in with_ohlc.columns:
+        # datetime 可为字符串 (上游/测试假帧): 统一成 us 精度, 与分钟K响应格式一致
+        if with_ohlc.schema["datetime"] == pl.String:
+            with_ohlc = with_ohlc.with_columns(pl.col("datetime").str.to_datetime("%Y-%m-%dT%H:%M:%S"))
+        for part in with_ohlc.partition_by("symbol", maintain_order=True):
+            result[part["symbol"][0]] = part.drop("symbol")
+    return _gzip_raw(
+        request,
+        _batch_frames_json(
+            result, "datetime", "%Y-%m-%dT%H:%M:%S",
+            extra={"date": str(day), "source": "timeshare" if result else "empty",
+                   "prev_close": prev_closes.get(day)},
+        ),
         pref_key="minute_batch_compress",
     )
 

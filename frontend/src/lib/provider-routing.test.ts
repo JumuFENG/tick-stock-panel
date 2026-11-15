@@ -8,6 +8,7 @@ const CAPS: Pick<CapabilityRoute, 'id' | 'field'>[] = [
   { id: 'adj_factor', field: 'adj_factor_provider' },
   { id: 'realtime', field: 'realtime_data_provider' },
   { id: 'minute', field: 'minute_data_provider' },
+  { id: 'timeshare', field: 'timeshare_data_provider' },
   { id: 'depth5', field: 'depth5_data_provider' },
   { id: 'financial', field: 'financial_data_provider' },
   { id: 'full_minute', field: 'full_minute_data_provider' },
@@ -18,6 +19,7 @@ const ALL_FIELDS: ProviderField[] = [
   'adj_factor_provider',
   'realtime_data_provider',
   'minute_data_provider',
+  'timeshare_data_provider',
   'depth5_data_provider',
   'financial_data_provider',
   'full_minute_data_provider',
@@ -84,10 +86,11 @@ describe('buildProviderRouting', () => {
     expect(Object.keys(routing).sort()).toEqual([...ALL_FIELDS].sort())
   })
 
-  it('默认路由覆盖全部字段且均为 tickflow', () => {
+  it('默认路由覆盖全部字段, 分时默认 pylone (TickFlow 无此能力)', () => {
     expect(Object.keys(DEFAULT_ROUTING).sort()).toEqual([...ALL_FIELDS].sort())
-    const { etf_realtime_provider, ...routing } = DEFAULT_ROUTING
+    const { etf_realtime_provider, timeshare_data_provider, ...routing } = DEFAULT_ROUTING
     expect(new Set(Object.values(routing))).toEqual(new Set(['tickflow']))
     expect(etf_realtime_provider).toBe('')
+    expect(timeshare_data_provider).toBe('pylone')
   })
 })

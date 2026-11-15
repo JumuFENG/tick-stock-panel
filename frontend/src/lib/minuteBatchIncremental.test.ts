@@ -14,6 +14,7 @@ import type { MinuteKlineRow } from './api'
 vi.mock('./api', () => ({
   api: {
     klineMinuteBatch: vi.fn(),
+    timeshare: vi.fn(),
   },
 }))
 
@@ -23,6 +24,7 @@ const bars = (times: string[]): MinuteKlineRow[] =>
 beforeEach(() => {
   vi.clearAllMocks()
   resetKlineBatchLimits()
+  vi.mocked(api.timeshare).mockResolvedValue({ data: {}, date: null, source: 'empty' } as any)
 })
 
 describe('mergeInto', () => {
@@ -161,5 +163,40 @@ describe('fetchMinuteBatchIncremental', () => {
     expect(mock).toHaveBeenCalledTimes(1)
     expect(mock.mock.calls[0][3]).toBeUndefined()
     expect(Object.keys(out.data).sort()).toEqual(['a', 'b'])
+  })
+})
+
+describe('fetchMinuteBatchIncremental 分时优先', () => {
+  const tsRows = (times: string[]): MinuteKlineRow[] =>
+    times.map(datetime => ({ datetime, open: 5, high: 5, low: 5, close: 5, volume: 1, amount: 1, avg_price: 4.9 }))
+
+  it('用分时覆盖分钟K序列, 未返回分时的标的保留分钟K', async () => {
+    const qc = new QueryClient()
+    vi.mocked(api.klineMinuteBatch).mockResolvedValue({
+      data: { a: bars(['2026-11-13 09:31:00']), b: bars(['2026-11-13 09:31:00']) },
+      incremental: false,
+    } as any)
+    vi.mocked(api.timeshare).mockResolvedValue({
+      data: { a: tsRows(['2026-11-13 09:31:00', '2026-11-13 09:32:00']) },
+      date: '2026-11-13',
+      source: 'timeshare',
+    } as any)
+
+    const { data } = await fetchMinuteBatchIncremental(qc, ['a', 'b'])
+
+    expect(api.timeshare).toHaveBeenCalledWith(['a', 'b'])
+    expect(data.a.map(r => r.datetime)).toEqual(['2026-11-13 09:31:00', '2026-11-13 09:32:00'])
+    expect(data.a[0].avg_price).toBe(4.9)  // 均价线来自分时, 而不是 close 累计近似
+    expect(data.b.map(r => r.datetime)).toEqual(['2026-11-13 09:31:00'])
+    expect(data.b[0].avg_price).toBeUndefined()
+  })
+
+  it('分时请求失败时降级为分钟K, 不抛错', async () => {
+    const qc = new QueryClient()
+    vi.mocked(api.klineMinuteBatch).mockResolvedValue({ data: { a: bars(['09:31']) }, incremental: false } as any)
+    vi.mocked(api.timeshare).mockRejectedValue(new Error('boom'))
+
+    const { data } = await fetchMinuteBatchIncremental(qc, ['a'])
+    expect(data.a.map(r => r.datetime)).toEqual(['09:31'])
   })
 })

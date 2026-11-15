@@ -75,6 +75,21 @@ class PyloneClient:
             if isinstance(rows, list)
         }
 
+    def tlines(self, codes: list[str]) -> dict[str, list[list]]:
+        """批量当日分时(最近交易日全天, 无日期参数)。
+
+        行是位置数组 [时间, 价格, 成交量(股), 成交额(元), 均价]; 无数据的 code
+        服务端直接省略, 不报错。
+        """
+        data = self._get("/stock/tlines", {"code": ",".join(codes)})
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(code): [r for r in rows if isinstance(r, list)]
+            for code, rows in data.items()
+            if isinstance(rows, list)
+        }
+
     def quotes(self, codes: list[str]) -> dict[str, dict]:
         """批量快照(含买卖五档)。未知 code 服务端直接省略, 不报错。"""
         data = self._get("/stock/quotes", {"code": ",".join(codes)})

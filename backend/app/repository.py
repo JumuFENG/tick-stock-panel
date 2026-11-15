@@ -162,6 +162,7 @@ class DataStore:
             "kline_etf_enriched",
             "kline_etf_minute",
             "kline_minute",
+            "kline_timeshare",
             "adj_factor",
             "adj_factor_etf",
             "financials",
@@ -1908,6 +1909,24 @@ class KlineRepository:
             logger.warning("分钟复权投影失败, 按原始数据返回: %s", e)
             return df
 
+
+    def get_timeshare_batch(self, trade_date: date, symbols: list[str]) -> pl.DataFrame:
+        """某日分时查询 (当日/历史同一路径, 不分资产类型)。
+
+        symbols 为空 = 该日全部标的。分时不走复权投影 (原始价口径, 见
+        services/timeshare 模块说明), 列形状也与分钟K不同, 所以独立分区。
+        """
+        part = self.store.data_dir / "kline_timeshare" / f"date={trade_date.isoformat()}" / "part.parquet"
+        if not Path(part).exists():
+            return pl.DataFrame()
+        try:
+            lf = pl.scan_parquet(str(part))
+            if symbols:
+                lf = lf.filter(pl.col("symbol").is_in(symbols))
+            return guarded_collect(lf.sort(["symbol", "datetime"]))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("分时查询失败: %s", e)
+            return pl.DataFrame()
     def _minute_partition_path(self, asset_type: str, trade_date: date) -> str | None:
         """单日分钟K分区文件路径; 不存在 (含存量未迁移的旧 symbol= 分区) 返回 None。"""
         path = self._minute_dir_for(asset_type) / f"date={trade_date.isoformat()}" / "part.parquet"

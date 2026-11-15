@@ -26,7 +26,10 @@ from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import cn_today
 from app.parquet import parquet_glob, scan_parquet_compat
 from app.repository import KlineRepository
-from app.services import index_sync, instrument_sync, kline_sync
+from app.services import index_sync, instrument_sync, kline_sync, timeshare
+from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.services import preferences as _prefs
+from app.tickflow.pools import get_pool
 from app.services import preferences as _prefs
 from app.tickflow.pools import get_pool
 
@@ -772,6 +775,28 @@ def run_now(
             logger.info("sync_minute skipped: minute provider has no capability/dataset")
         else:
             logger.info("sync_minute skipped: user disabled")
+
+    # Step 2.55: 当日分时补完 — 核心指数每天都要有(看板/指数页分时图), 其余股票
+    # 只补盘中被看过、因而落了部分分时的那几只(盘中按需拉取只覆盖可见标的)。
+    # 上游分时只到最近交易日, 恒按 today 拉; 失败软处理(分时缺失回落分钟K)。
+    written_timeshare = 0
+    _ts_provider, _ts_reason = timeshare.resolve_provider()
+    if _ts_provider is None:
+        skipped.append("sync_timeshare")
+        logger.info("sync_timeshare skipped: %s", _ts_reason or "未配置分时数据源")
+    else:
+        try:
+            emit("sync_timeshare", 93, "补完当日分时…")
+            ts_symbols = list(CORE_INDEX_SYMBOLS)
+            for sym in timeshare.pending_symbols(repo, today):
+                if sym not in ts_symbols:
+                    ts_symbols.append(sym)
+            written_timeshare = timeshare.complete_day(repo, today, ts_symbols)
+            emit("sync_timeshare", 94, f"当日分时完成,{written_timeshare} 行")
+            logger.info("sync_timeshare: %d symbols, %d rows", len(ts_symbols), written_timeshare)
+        except Exception as e:  # noqa: BLE001
+            emit("sync_timeshare", 94, f"当日分时失败:{e}")
+            stage_errors.append(f"timeshare: {e}")
 
     # Step 2.6: 市场环境(regime) 增量计算 — enriched 已就绪后聚合环境指标。
     # 双检测(缺口+stale), 自动补算遗漏/被覆写的日。软失败: 不阻断主管道。

@@ -350,7 +350,6 @@ export function EChartsIntraday({
   showAvgLine = true,
 }: Props) {
   const digits = pricePrecision(assetType)
-  const averageVisible = showAvgLine && assetType !== 'index'
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<ECharts | null>(null)
   const roRef = useRef<ResizeObserver | null>(null)
@@ -371,6 +370,8 @@ export function EChartsIntraday({
   const [yMode, setYMode] = useState<YMode>('adaptive')
   const ct = useChartTheme()
   const avgPrices = useMemo(() => computeIntradayAverage(data, assetType), [data, assetType])
+  // 指数默认不画均价 (指数成交额不可合成), 但分时源带点位均价时照画
+  const averageVisible = showAvgLine && (assetType !== 'index' || avgPrices.some(value => value != null))
   const summary = useMemo(() => summarizeMinutes(data), [data])
 
   // 分时线颜色：基于最新价 vs 昨收

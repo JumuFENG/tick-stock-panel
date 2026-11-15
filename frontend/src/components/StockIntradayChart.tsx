@@ -60,6 +60,16 @@ export function StockIntradayChart({
     refetchInterval: historical ? false : minuteRefetchInterval(refetchIntervalMs),
   })
 
+  // 分时优先源: 只看图上的这一只, 按需拉当日分时 (与分钟查询同一套轮询停表规则)。
+  // 历史日期后端只读本地分区, 没有就返回空 → 下面是空, 自然回落分钟K。
+  const tsDate = date === cnToday() ? date : date ?? ''
+  const timeshare = useQuery({
+    queryKey: QK.timeshare([symbol], tsDate),
+    queryFn: () => api.timeshare([symbol], date ?? undefined),
+    enabled: !!symbol && !!date,
+    refetchInterval: minuteRefetchInterval(refetchIntervalMs),
+  })
+
   const fetchMinute = useMutation({
     mutationFn: () => api.syncMinuteSingle(symbol),
     onSuccess: () => {
@@ -70,19 +80,27 @@ export function StockIntradayChart({
     },
   })
 
+  // 分时数据可用时以其为准 (带均价线, 是原始价口径的当日分时)
+  const tsRows = timeshare.data?.data?.[symbol] ?? []
+  const useTimeshare = tsRows.length > 0
   const minuteRows: MinuteKlineRow[] = useMemo(
-    () => minute.data?.rows.filter(row => row.datetime.slice(0, 10) === date) ?? [],
-    [minute.data?.rows, date],
+    () => useTimeshare
+      ? tsRows
+      : minute.data?.rows.filter(row => row.datetime.slice(0, 10) === date) ?? [],
+    [useTimeshare, tsRows, minute.data?.rows, date],
   )
   // source=none 表示本地无数据且 TickFlow 也拉不到 (停牌/复牌延迟/非交易日)
   // 此时不弹"是否获取"询问窗, 只做静态提示, 避免误导用户去拉明知拉不到的数据
   const sourceIsNone = minute.data?.source === 'none'
   // 指数分钟K无本地存储且不支持落库获取 (后端 sync_minute_single 显式拒绝), 不显示获取按钮
   const isIndex = minute.data?.asset_type === 'index'
+  const isLoading = useTimeshare ? timeshare.isLoading : minute.isLoading
+  // 分时永远整日一次给全, 没有"不完整"态 → local_partial 横幅只跟随分钟K来源
+  const localPartial = !useTimeshare && minute.data?.source === 'local_partial'
   const customChart = renderer === 'lightweight' && customIndicators
   const Chart = customChart ? CustomIntraday : renderer === 'lightweight' ? LightweightIntraday : EChartsIntraday
-  const chartHeight = renderer === 'lightweight' && !customChart && minute.data?.source === 'local_partial' ? Math.max(260, height - 32) : height
-  const partialNotice = minute.data?.source === 'local_partial' ? (
+  const chartHeight = renderer === 'lightweight' && !customChart && localPartial ? Math.max(260, height - 32) : height
+  const partialNotice = localPartial ? (
     <div className={`${customChart ? '' : 'mb-1'} flex flex-wrap items-center gap-2 rounded border border-warning/30 bg-warning/5 px-2 py-1 text-[10px] text-warning`}>
       <span>该日分钟数据不完整：{minute.data.actual ?? minuteRows.length}/{minute.data.expected ?? 240} 根</span>
       {reviewingHistory ? <span>可在数据页补齐该交易日</span> : <button type="button" onClick={() => fetchMinute.mutate()} disabled={fetchMinute.isPending}
@@ -102,8 +120,8 @@ export function StockIntradayChart({
   return (
     <div className={`${className ?? ''} ${alignedLayout ? 'stock-chart-stack' : ''}`} style={{ height: renderer === 'lightweight' && minuteRows.length > 0 ? undefined : height, minHeight: height, flexShrink: 0 }}>
       {minuteRows.length === 0 && <div className={alignedLayout ? 'stock-chart-full-state h-full' : 'h-full'}>
-      {minute.isLoading && <div className="text-xs text-muted py-2">分时加载中…</div>}
-      {!minute.isLoading && minuteRows.length === 0 && (
+      {isLoading && <div className="text-xs text-muted py-2">分时加载中…</div>}
+      {!isLoading && minuteRows.length === 0 && (
         <>
           {reviewingHistory ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-secondary">
@@ -174,7 +192,7 @@ export function StockIntradayChart({
             symbol={symbol}
             data={minuteRows}
             height={chartHeight}
-            prevClose={minute.data?.prev_close ?? prevClose}
+            prevClose={useTimeshare ? timeshare.data?.prev_close ?? prevClose : minute.data?.prev_close ?? prevClose}
             dailySummary={dailySummary}
             date={date}
             priceLimit={minute.data?.price_limit ?? undefined}

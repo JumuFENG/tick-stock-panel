@@ -4,7 +4,7 @@ import { Download, Loader2, RefreshCw } from 'lucide-react'
 import { api, type MinuteKlineSession } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { mergeMinuteRows } from '@/lib/minuteBatchIncremental'
-import { klineMinuteQueryOptions, klineMinuteRangeQueryOptions, minuteRefetchInterval } from '@/lib/kline'
+import { cnToday, klineMinuteQueryOptions, klineMinuteRangeQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import { toast } from '@/components/Toast'
 import type { ChartRenderer } from '@/lib/chart-types'
 
@@ -48,14 +48,34 @@ export function StockMultiDayIntradayChart({
     enabled: !!symbol,
     refetchInterval: minuteRefetchInterval(refetchIntervalMs),
   })
+  // 分时优先: 只替换「当日」那一段 (带均价线); 历史各日依旧走分钟K —
+  // 上游没有历史分时接口, 且本地分区只覆盖被看过的那几天, 换源会让图前后不一致。
+  const today = cnToday()
+  const timeshare = useQuery({
+    queryKey: QK.timeshare([symbol], today),
+    queryFn: () => api.timeshare([symbol], today),
+    enabled: !!symbol,
+    refetchInterval: minuteRefetchInterval(refetchIntervalMs),
+  })
 
   const sessions = useMemo(() => {
     const byDate = new Map<string, MinuteKlineSession>()
     for (const session of history.data?.sessions ?? []) byDate.set(session.date, session)
 
+    const tsRows = timeshare.data?.data?.[symbol] ?? []
+    if (tsRows.length > 0) {
+      const existing = byDate.get(today)
+      byDate.set(today, {
+        date: today,
+        prev_close: timeshare.data?.prev_close ?? existing?.prev_close ?? latest.data?.prev_close ?? null,
+        rows: tsRows,
+      })
+    }
+
     const latestDate = latest.data?.date
     const latestRows = latest.data?.rows ?? []
-    if (latestDate && latestRows.length > 0) {
+    // 当日已由分时接管时不再叠分钟K (两套源价格基准不同, 合并会串味)
+    if (latestDate && latestRows.length > 0 && latestDate !== (tsRows.length > 0 ? today : null)) {
       const existing = byDate.get(latestDate)
       // 补齐落盘后，短缓存/延迟响应中的实时序列可能比本地历史尾部更旧。
       const existingTail = existing?.rows.at(-1)?.datetime
@@ -71,7 +91,7 @@ export function StockMultiDayIntradayChart({
     return Array.from(byDate.values())
       .sort((left, right) => left.date.localeCompare(right.date))
       .slice(-days)
-  }, [days, history.data?.sessions, latest.data])
+  }, [days, history.data?.sessions, latest.data, timeshare.data, symbol, today])
 
   const syncMinute = useMutation({
     mutationFn: () => api.syncMinuteSingle(symbol, days),

@@ -34,7 +34,7 @@ display_name: "我的数据源"                 # 设置页显示名
 runtime: none                            # 运行时类型: node | python | none
 entry: app.plugins.my_source.provider:MyProvider   # provider 类的导入路径
 check: app.plugins.my_source.bridge:availability   # 可用性检测函数(可选)
-datasets: [realtime]                     # 支持: daily/adj_factor/minute/realtime/depth5/full_minute/financial
+datasets: [realtime]                     # 支持: daily/adj_factor/minute/timeshare/realtime/depth5/financial/full_minute
 api_key_env: MY_SOURCE_API_KEY           # (可选)声明后设置页提供 Key 输入框
 hidden: false                            # (可选)true = 已加载但对设置页隐藏,不注册不展示
 description: |
@@ -137,6 +137,12 @@ def availability() -> tuple[bool, str]:
 这是当前框架的设计行为。要么在数据里尽量覆盖指数/ETF,要么接受降级并在
 `description` 里向用户说明覆盖范围。
 
+`timeshare`(分时)是「有则用、无则回落」的增强数据集:TickFlow 没有分时端点,
+所以它的能力候选里永远只有插件 —— 未配置/不可用时各分时图自动用分钟K合成画一条
+价格线(没有均价),不会出现「功能不可用」的报错。分时按 `kline_timeshare` 独立
+分区落盘(不混入 `kline_minute`:分时无 OHLC 且是原始价,混存会污染回测与复权投影),
+只在需要画图时按需拉当日,盘后由管道补齐当日。
+
 ## Provider 接口契约
 
 Provider 是普通 Python 类(无需继承基类),方法签名对齐 `GenericHTTPProvider`,
@@ -174,6 +180,13 @@ class MyProvider:
     def iter_minute(self, symbols, start_time, end_time, asset_type="stock",
                     freq="1m", on_chunk_done=None) -> Iterator[pl.DataFrame]:
         """(可选)有界分批返回与 get_minute 同形的分钟K;历史落盘优先消费。"""
+
+    def get_timeshare(self, symbols: list[str], asset_type: str = "stock") -> pl.DataFrame:
+        """(声明 timeshare 时实现) 当日分时: [symbol, datetime(北京墙钟), close, volume(手),
+        amount(元), avg_price]。一分时一行、无 OHLC、恒为原始价, 且只有最近交易日
+        (上游普遍没有历史分时接口); 均价无法可靠给出时返回 null 不得合成 ——
+        指数的成交额是「点位×成交量」伪值, 用 amount/volume 算出的均价是错的。
+        无分时的标的直接省略行, 调用方回落分钟K合成。"""
 
     def get_intraday_batch(self, symbols, count=300, asset_type="stock") -> pl.DataFrame:
         """(声明 full_minute 数据集时实现) 全量分钟修复轮: 给定标的当日 1 分钟K,

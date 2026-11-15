@@ -26,6 +26,7 @@ _RULES: list[tuple[str, str, str]] = [
     # read:market — 行情读取
     ("GET", "/api/kline/instruments/search", "read:market"),
     ("GET", "/api/kline/daily", "read:market"),
+    ("POST", "/api/kline/timeshare", "read:market"),
     ("GET", "/api/kline/minute", "read:market"),
     ("GET", "/api/kline/minute-range", "read:market"),
     ("GET", "/api/intraday/status", "read:market"),

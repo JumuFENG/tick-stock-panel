@@ -87,7 +87,9 @@ export function buildIntradayModel(sessions: MinuteKlineSession[], showAverage =
     let previous = session.prev_close
     const flush = () => {
       if (priceSegment.length) series.push({ id: `${session.date}:price:${segment}`, type: 'Area', pane: 0, color, data: priceSegment })
-      if (showAverage && assetType !== 'index' && averageSegment.length) series.push({ id: `${session.date}:average:${segment}`, type: 'Line', pane: 0, color: CHART_COLORS.average, data: averageSegment })
+      // 指数默认无均价 (成交额口径不可合成), 但分时源自带点位均价时同样画第二条线
+      const hasAverage = averages.some(value => value != null)
+      if (showAverage && (assetType !== 'index' || hasAverage) && averageSegment.length) series.push({ id: `${session.date}:average:${segment}`, type: 'Line', pane: 0, color: CHART_COLORS.average, data: averageSegment })
       priceSegment = []; averageSegment = []; segment++
     }
     for (const minute of PLOT_DAY_TIMES) {

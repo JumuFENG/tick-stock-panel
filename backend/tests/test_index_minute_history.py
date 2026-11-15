@@ -23,6 +23,9 @@ def context(monkeypatch):
     monkeypatch.setattr(indices, "cn_today", lambda: date(2026, 9, 13))
     monkeypatch.setattr(indices.trading_day, "is_trading_day", lambda: False)
     monkeypatch.setattr(indices.preferences, "get_minute_data_provider", lambda: "custom_a")
+    # 本夹具锁定「无分时源」路径: 这些用例验证的是分钟K路由与缓存契约,
+    # 分时优先/回落由 tests/test_timeshare_api.py 覆盖。
+    monkeypatch.setattr(indices.timeshare, "resolve_provider", lambda: (None, None))
     repo = MagicMock()
     repo.get_index_instruments.return_value = pl.DataFrame({
         "symbol": ["000001.SH"], "name": ["上证指数"],

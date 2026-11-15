@@ -61,6 +61,16 @@ CAPABILITY_REGISTRY: list[dict] = [
         "tf_tier": "pro",
     },
     {
+        "id": "timeshare",
+        "label": "分时",
+        "desc": "当日分时价格与均价线",
+        "field": "timeshare_data_provider",
+        "default": "pylone",
+        # TickFlow 无分时端点: tf_tier=None 表示「只由插件提供」, 恒不进 TickFlow 候选
+        # (分时缺失时图表回落分钟K合成, 不是功能不可用)
+        "tf_tier": None,
+    },
+    {
         "id": "depth5",
         "label": "五档盘口",
         "desc": "连板梯队封单与盘口深度",
@@ -163,7 +173,8 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
     for cap in CAPABILITY_REGISTRY:
         # field=None → 不可路由能力 (仅 TickFlow 提供, 无路由偏好), 生效源恒为默认
         effective = current.get(cap["field"], cap["default"]) if cap["field"] else cap["default"]
-        tf_available = tier_rank >= _TIER_RANK[cap["tf_tier"]]
+        # tf_tier=None: TickFlow 结构性不提供 (如分时), 恒不进候选
+        tf_available = cap["tf_tier"] is not None and tier_rank >= _TIER_RANK[cap["tf_tier"]]
         candidates: list[dict] = []
         pending: list[dict] = []
         if tf_available:
@@ -220,6 +231,7 @@ def _current_routing() -> dict[str, str]:
         "realtime_data_provider": preferences.get_realtime_data_provider(),
         "daily_data_provider": preferences.get_daily_data_provider(),
         "minute_data_provider": preferences.get_minute_data_provider(),
+        "timeshare_data_provider": preferences.get_timeshare_data_provider(),
         "full_minute_data_provider": preferences.get_full_minute_data_provider(),
         "depth5_data_provider": preferences.get_depth5_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
@@ -247,7 +259,7 @@ def resolve_capability_sources(tickflow_tier: str = "none") -> list[dict]:
         if not field:
             continue
         effective = current.get(field, cap["default"])
-        tf_available = tier_rank >= _TIER_RANK[cap["tf_tier"]]
+        tf_available = cap["tf_tier"] is not None and tier_rank >= _TIER_RANK[cap["tf_tier"]]
         provider_names = {"tickflow"} if tf_available else set()
         provider_names |= {
             s["name"] for s in sources
