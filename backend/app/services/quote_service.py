@@ -1172,6 +1172,9 @@ class QuoteService:
             except Exception as e:  # noqa: BLE001
                 logger.warning("日K写盘失败: %s", e)
 
+        # ---- 成交额分时采样: 看板「较昨同刻」的样本靠轮询逐分钟攒 ----
+        self._sample_market_amount(daily_df, partial_assets)
+
         etf_daily_df = self._build_daily(etf_records)
         if not etf_daily_df.is_empty() and self._repo:
             try:
@@ -1466,6 +1469,25 @@ class QuoteService:
         morning = dt_time(9, 30) <= t <= dt_time(11, 30)
         afternoon = dt_time(13, 0) <= t <= dt_time(15, 0)
         return now.weekday() < 5 and (morning or afternoon)
+
+    def _sample_market_amount(self, daily_df: pl.DataFrame, partial_assets: set[str] | None) -> None:
+        """成交额分时采样: 看板「较昨同刻」需要昨日样本, 只靠看板请求攒不到。
+
+        口径与 market_overview_builder 的 amount.total 一致 (当日有效股票行 amount 求和);
+        部分股票源补拉的轮次只含子集, 跳过不采。
+        """
+        if (self._repo is None or daily_df.is_empty() or "amount" not in daily_df.columns
+                or (partial_assets and "stock" in partial_assets)
+                or not self._is_continuous_trading()):
+            return
+        from app.services import market_amount
+
+        try:
+            market_amount.observe(
+                self._repo.store.data_dir, float(daily_df["amount"].sum() or 0), live=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("成交额分时采样失败: %s", e)
 
     @staticmethod
     def _is_auction_strategy_window() -> bool:

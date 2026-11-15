@@ -1,3 +1,4 @@
+import json
 from datetime import date, datetime
 
 import pytest
@@ -51,3 +52,27 @@ def test_prev_same_time_skips_days_without_samples(tmp_path, weekend):
 
 def test_prev_same_time_without_any_history(tmp_path):
     assert ma.prev_same_time(tmp_path, date(2026, 11, 13), "10:00") is None
+
+
+def test_poll_round_samples_market_amount(tmp_path, monkeypatch):
+    """轮询每轮顺手采样, 不依赖看板请求打开才有昨日样本。"""
+    from types import SimpleNamespace
+
+    import polars as pl
+
+    from app.services import quote_service as qs
+
+    _freeze(monkeypatch, datetime(2026, 11, 13, 10, 0))
+    monkeypatch.setattr(qs, "cn_now", lambda: datetime(2026, 11, 13, 10, 0))
+    service = qs.QuoteService()
+    service._repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+
+    rows = pl.DataFrame({"symbol": ["600519.SH", "000001.SZ"], "amount": [1234.0, 66.0]})
+    service._sample_market_amount(rows, None)
+
+    samples = json.loads((tmp_path / "market_amount" / "date=2026-11-13.json").read_text())
+    assert samples == {"10:00": 1300.0}
+
+    # 部分源补拉的轮次只含子集股票, 不能当成全市场成交额
+    service._sample_market_amount(rows, {"stock"})
+    assert json.loads((tmp_path / "market_amount" / "date=2026-11-13.json").read_text()) == {"10:00": 1300.0}
