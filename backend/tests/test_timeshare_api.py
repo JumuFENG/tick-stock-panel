@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -17,7 +17,7 @@ def _ts_df() -> pl.DataFrame:
     return pl.DataFrame(
         {
             "symbol": ["600519.SH"] * 2,
-            "datetime": ["2026-11-13T09:31:00", "2026-11-13T09:32:00"],
+            "datetime": [datetime(2026, 11, 13, 9, 31), datetime(2026, 11, 13, 9, 32)],
             "close": [10.0, 10.5],
             "volume": [100.0, 200.0],
             "amount": [1.0e5, 2.0e5],

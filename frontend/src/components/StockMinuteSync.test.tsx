@@ -10,6 +10,7 @@ import { StockMultiDayIntradayChart } from './StockMultiDayIntradayChart'
 
 vi.mock('@/lib/api', () => ({ api: {
   klineMinuteBatch: vi.fn(), klineMinute: vi.fn(), klineMinuteRange: vi.fn(), syncMinuteSingle: vi.fn(),
+  timeshare: vi.fn(), capabilityMatrix: vi.fn(),
 } }))
 vi.mock('@/components/EChartsIntraday', () => ({ EChartsIntraday: () => <div>分时图</div> }))
 vi.mock('@/components/EChartsMultiDayIntraday', () => ({
@@ -57,6 +58,8 @@ beforeEach(() => {
   vi.mocked(api.syncMinuteSingle).mockImplementation(() => new Promise(resolve => {
     completeSync = () => { available = true; resolve({ status: 'ok', symbol: SYMBOL, rows: 2 }) }
   }))
+  vi.mocked(api.timeshare).mockResolvedValue({ data: {}, date: null, source: 'empty' })
+  vi.mocked(api.capabilityMatrix).mockResolvedValue({ capabilities: [] })
 })
 
 afterEach(async () => {

@@ -95,6 +95,30 @@ def test_today_fetches_persists_and_refetches_until_close(repo):
     assert timeshare.read_day(repo, today, ["600519.SH"]).height == 2
 
 
+def test_complete_local_day_does_not_refetch(repo):
+    """收盘后本地已走到 15:00 的标的: 不再打上游、不再重写分区 (分时图盘后仍会轮询)。"""
+    today = date(2026, 11, 13)
+    timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 15:00", 11.0)]))
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "_fetch") as fetch:
+        out = timeshare.ensure_day(repo, today, ["600519.SH"])
+    fetch.assert_not_called()
+    assert out.height == 2
+
+
+def test_partial_symbol_still_fetched_next_to_complete_one(repo):
+    """同一次请求里已走完的标的不能挡住缺尾标的的补拉 (按标的判定, 不按整块)。"""
+    today = date(2026, 11, 13)
+    timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 15:00", 11.0)]))
+    timeshare.persist(repo, _df("000001.SZ", [("2026-11-13 09:31", 20.0)]))
+    full = _df("000001.SZ", [("2026-11-13 09:31", 20.0), ("2026-11-13 15:00", 21.0)])
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "_fetch", return_value=full) as fetch:
+        out = timeshare.ensure_day(repo, today, ["600519.SH", "000001.SZ"])
+    fetch.assert_called_once_with(["000001.SZ"], "stock")
+    assert out.height == 4
+
+
 def test_fetch_failure_falls_back_to_local(repo):
     today = date(2026, 11, 13)
     timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0)]))
@@ -126,6 +150,16 @@ def test_complete_day_unconditional_and_counts_rows(repo):
         assert timeshare.complete_day(repo, today, ["600519.SH"]) == 2
     assert fetch.call_count == 2
     assert timeshare.read_day(repo, today, ["600519.SH"]).height == 2
+
+
+def test_complete_day_clears_negative_cache_by_data_date(repo):
+    """盘后管道可能按周末日期调用: 负缓存按数据实际日期清, 才清得掉盘中标记。"""
+    full = _df("600519.SH", [("2026-11-13 14:59", 10.0)])
+    timeshare._EMPTY_SEEN.clear()
+    timeshare._EMPTY_SEEN[("600519.SH", "2026-11-13", "")] = 0.0
+    with patch.object(timeshare, "_fetch", return_value=full):
+        timeshare.complete_day(repo, date(2026, 11, 15), ["600519.SH"])
+    assert ("600519.SH", "2026-11-13", "") not in timeshare._EMPTY_SEEN
 
 
 def test_pending_symbols_lists_unfinished_only(repo):

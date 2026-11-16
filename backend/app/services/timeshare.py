@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import date, datetime, timedelta
 
 import polars as pl
@@ -33,6 +34,8 @@ _CLOSE_MINUTE = (15, 0)
 # provider 明确返回空时的负缓存, 避免分时图轮询把上游打穿 (pylone 无批量以外的节流)
 _EMPTY_TTL_S = 60.0
 _EMPTY_SEEN: dict[tuple[str, str, str], float] = {}
+# 分时分区写入串行化 (见 persist)
+_PERSIST_LOCK = threading.Lock()
 
 
 def resolve_provider() -> tuple[object | None, str | None]:
@@ -100,18 +103,15 @@ def read_day(repo, day: date, symbols: list[str]) -> pl.DataFrame:
     return repo.get_timeshare_batch(day, symbols)
 
 
-def _is_day_incomplete(day: date, df: pl.DataFrame) -> bool:
-    """当日分区是否还没走完 (未到 15:00, 或数据停在 15:00 之前)。"""
-    today = cn_today()
-    if day != today:
-        return False
-    now = datetime.now(CN_TZ)
-    if (now.hour, now.minute) < _CLOSE_MINUTE:
-        return True
-    if df.is_empty() or "datetime" not in df.columns:
-        return True
-    last = df["datetime"].max()
-    return isinstance(last, datetime) and (last.hour, last.minute) < _CLOSE_MINUTE
+def _complete_symbols(df: pl.DataFrame) -> set[str]:
+    """本地已走到收盘那根 (15:00) 的标的。只看数据, 不看日历 —— 调用方已确认是最近交易日。"""
+    if df.is_empty() or "datetime" not in df.columns or "symbol" not in df.columns:
+        return set()
+    last = df.group_by("symbol").agg(pl.col("datetime").max().alias("last"))
+    return {
+        symbol for symbol, stamp in zip(last["symbol"].to_list(), last["last"].to_list())
+        if isinstance(stamp, datetime) and (stamp.hour, stamp.minute) >= _CLOSE_MINUTE
+    }
 
 
 def _fetch(symbols: list[str], asset_type: str) -> pl.DataFrame:
@@ -132,12 +132,18 @@ def _fetch(symbols: list[str], asset_type: str) -> pl.DataFrame:
 
 
 def persist(repo, df: pl.DataFrame) -> int:
-    """分时落盘 (按 symbol+datetime 原子合并, 复用分钟K的写入实现)。"""
+    """分时落盘 (按 symbol+datetime 原子合并, 复用分钟K的写入实现)。
+
+    分区写入是「读→合并→原子写」: 该端点跑在请求热路径 (表格批量/个股详情/指数
+    三处并发), 两个请求同时读写同一天分区会互相覆盖, 后写者用旧快照抹掉先写者的
+    symbol。串行化 (数据量小, 写一次克制) 比给整个分钟写入路径加锁影响面小。
+    """
     from app.services.kline_sync import _write_minute_partition
 
     if df.is_empty():
         return 0
-    return _write_minute_partition(df, repo.store.data_dir / TIMESHARE_DIR)
+    with _PERSIST_LOCK:
+        return _write_minute_partition(df, repo.store.data_dir / TIMESHARE_DIR)
 
 
 def _mark_empty(day: date, symbols: list[str]) -> None:
@@ -172,7 +178,11 @@ def ensure_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock"
     if day != latest_day(repo):
         return local  # 历史日期: 不拉
 
-    pending = [s for s in symbols if not _recently_empty(day, s)]
+    # 收盘后已定版的标的不再重拉重写 —— 分时图在收盘后仍会被轮询, 上游不再变化,
+    # 每轮重写分区是纯浪费且放大并发写风险。逐标的判定: 同一次请求里可能既有
+    # 走完 15:00 的, 也有盘中看过但缺尾的 (后者才需要补)。
+    done = _complete_symbols(local)
+    pending = [s for s in symbols if s not in done and not _recently_empty(day, s)]
     if not pending:
         return local
     # 当日已有本地数据且未到收盘时, 逐轮覆盖式重拉(分时是累计序列, 拉全天后原子合并);
@@ -199,7 +209,9 @@ def complete_day(repo, day: date, symbols: list[str], *, asset_type: str = "stoc
     fetched = _fetch(symbols, asset_type)
     if fetched.is_empty():
         return 0
-    _clear_empty(day, symbols)
+    # 负缓存按数据实际日期清: 调用方的 day 可能是周末/非交易日, 与盘中标记的键不同
+    stamp = fetched["datetime"].dt.date().max() if "datetime" in fetched.columns else None
+    _clear_empty(stamp or day, symbols)
     return persist(repo, fetched)
 
 

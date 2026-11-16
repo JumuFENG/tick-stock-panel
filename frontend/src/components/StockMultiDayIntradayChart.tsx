@@ -50,7 +50,8 @@ export function StockMultiDayIntradayChart({
   })
   // 分时优先: 只替换「当日」那一段 (带均价线); 历史各日依旧走分钟K —
   // 上游没有历史分时接口, 且本地分区只覆盖被看过的那几天, 换源会让图前后不一致。
-  const today = cnToday()
+  // 非交易日/盘前: latest 回退到上一交易日, 分时也只覆盖那一天。
+  const today = latest.data?.date ?? cnToday()
   const timeshare = useQuery({
     queryKey: QK.timeshare([symbol], today),
     queryFn: () => api.timeshare([symbol], today),

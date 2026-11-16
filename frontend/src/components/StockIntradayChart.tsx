@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { cnToday, klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
+import { klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import type { DailySummary } from '@/lib/intraday-chart'
 import type { ChartRenderer } from '@/lib/chart-types'
 
@@ -62,9 +62,8 @@ export function StockIntradayChart({
 
   // 分时优先源: 只看图上的这一只, 按需拉当日分时 (与分钟查询同一套轮询停表规则)。
   // 历史日期后端只读本地分区, 没有就返回空 → 下面是空, 自然回落分钟K。
-  const tsDate = date === cnToday() ? date : date ?? ''
   const timeshare = useQuery({
-    queryKey: QK.timeshare([symbol], tsDate),
+    queryKey: QK.timeshare([symbol], date ?? ''),
     queryFn: () => api.timeshare([symbol], date ?? undefined),
     enabled: !!symbol && !!date,
     refetchInterval: minuteRefetchInterval(refetchIntervalMs),

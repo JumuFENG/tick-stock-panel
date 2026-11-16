@@ -191,6 +191,31 @@ describe('fetchMinuteBatchIncremental 分时优先', () => {
     expect(data.b[0].avg_price).toBeUndefined()
   })
 
+  it('矩阵已知分时源不可用时跳过补丁请求, 缓存缺失时照常尝试', async () => {
+    const qc = new QueryClient()
+    vi.mocked(api.klineMinuteBatch).mockResolvedValue({ data: { a: bars(['09:31']) }, incremental: false } as any)
+    qc.setQueryData(QK.capabilityMatrix, { capabilities: [{ id: 'timeshare', usable: false }] })
+
+    await fetchMinuteBatchIncremental(qc, ['a'])
+    expect(api.timeshare).not.toHaveBeenCalled()
+
+    qc.clear()
+    vi.mocked(api.klineMinuteBatch).mockResolvedValue({ data: { a: bars(['09:31']) }, incremental: false } as any)
+    await fetchMinuteBatchIncremental(qc, ['a'])
+    expect(api.timeshare).toHaveBeenCalledTimes(1)
+  })
+
+  it('分时补丁与分钟K同源分块: 大表不会被单请求上限整表拒绝', async () => {
+    const qc = new QueryClient()
+    setKlineBatchLimits({ minute: 120 })
+    vi.mocked(api.klineMinuteBatch).mockResolvedValue({ data: {}, incremental: true } as any)
+    const symbols = Array.from({ length: 250 }, (_, i) => `s${i}`)
+
+    await fetchMinuteBatchIncremental(qc, symbols)
+
+    expect(vi.mocked(api.timeshare).mock.calls.map(c => (c[0] as string[]).length)).toEqual([120, 120, 10])
+  })
+
   it('分时请求失败时降级为分钟K, 不抛错', async () => {
     const qc = new QueryClient()
     vi.mocked(api.klineMinuteBatch).mockResolvedValue({ data: { a: bars(['09:31']) }, incremental: false } as any)

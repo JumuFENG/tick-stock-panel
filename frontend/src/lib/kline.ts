@@ -113,6 +113,7 @@ function rowMinute(r: { datetime?: string } | undefined): string {
  * - 响应日期 < 北京今天 → 停: 历史日的本地分钟K不可变 (周末"最新"会被
  *   后端回退到上一交易日, 同样命中此规则)
  * - 当日: 收盘根 (≥15:00 的K) 已出现 **且** 已过 15:30 → 停。
+ *   分时源的响应把行放在 data[symbol] 里 (没有 rows), 同一条收盘根判据一并适用。
  *   完整性**只认收盘根, 不按根数** —— 实测本系统全天 241 根 (首根 09:30
  *   竞价根 + 15:00 收盘根), 按根数阈值会在第 240 根 (14:59) 到位时误停,
  *   恰好错过 15:00 收盘根; 收盘根判据还天然兼容盘中缺根与部分交易日。
@@ -128,7 +129,7 @@ export function minuteRefetchInterval(ms?: number) {
     if (!d) return ms
     if (d.source === 'none') return false
     if (typeof d.date === 'string' && d.date < cnToday()) return false
-    const closeBarArrived = (d.rows ?? []).some((r: { datetime?: string }) => rowMinute(r) >= CLOSE_MINUTE)
+    const closeBarArrived = (d.rows ?? Object.values(d.data ?? {}).flat()).some((r: { datetime?: string }) => rowMinute(r) >= CLOSE_MINUTE)
     if (closeBarArrived && cnNowHHMM() >= MARKET_ALL_OVER) return false
     return ms
   }

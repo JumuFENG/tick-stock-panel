@@ -1141,9 +1141,6 @@ def get_timeshare(request: Request, body: dict):
     with_ohlc = timeshare.add_ohlc_from_close(df)
     result: dict[str, pl.DataFrame] = {}
     if not with_ohlc.is_empty() and "symbol" in with_ohlc.columns:
-        # datetime 可为字符串 (上游/测试假帧): 统一成 us 精度, 与分钟K响应格式一致
-        if with_ohlc.schema["datetime"] == pl.String:
-            with_ohlc = with_ohlc.with_columns(pl.col("datetime").str.to_datetime("%Y-%m-%dT%H:%M:%S"))
         for part in with_ohlc.partition_by("symbol", maintain_order=True):
             result[part["symbol"][0]] = part.drop("symbol")
     return _gzip_raw(

@@ -70,14 +70,26 @@ const CAP_ICON: Record<string, React.ComponentType<{ className?: string }>> = {
   financial: Landmark,
 }
 
-/** TickFlow 档位要求文本: none → 全档位, 其余 → starter+ 形式 */
-function tierReqText(tier: string): string {
+/** TickFlow 档位要求文本: none → 全档位, 其余 → starter+ 形式, null → 不提供 */
+function tierReqText(tier: string | null): string {
+  if (tier == null) return '不提供'
   return tier === 'none' ? '全档位' : `${tier}+`
 }
 
 /** TickFlow 档位要求徽标: 按所需档位配色, 当前档位不足时琥珀描边提示。
  *  仅用于 TickFlow 详情的档位介绍表 (能力卡上不展示档位信息)。 */
-function TierReqChip({ tier, currentLabel }: { tier: string; currentLabel?: string }) {
+function TierReqChip({ tier, currentLabel }: { tier: string | null; currentLabel?: string }) {
+  // tf_tier=null: TickFlow 结构性不提供 (如分时), 没有档位要求可展示
+  if (tier == null) {
+    return (
+      <span
+        title="TickFlow 无此能力端点, 只能由插件提供"
+        className="inline-flex h-[15px] shrink-0 items-center rounded bg-elevated/60 px-1.5 text-[9px] font-medium leading-none text-muted/70"
+      >
+        仅插件
+      </span>
+    )
+  }
   const text = tierReqText(tier)
   const req = TIER_RANK[tier] ?? -1
   const unmet = currentLabel != null && tierRank(currentLabel) < req
@@ -662,17 +674,23 @@ function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
     <div className="flex flex-wrap gap-1">
       {caps.map(cap => {
         const servingNow = servingSet.has(cap.id)
-        const locked = isTickFlow && !cap.tf_available
+        // tf_tier=null: TickFlow 结构性不提供 (如分时), 既不是「已适配」也不是「档位锁定」
+        const unsupported = isTickFlow && cap.tf_tier == null
+        const locked = isTickFlow && cap.tf_tier != null && !cap.tf_available
         const cls = servingNow
           ? 'bg-accent/15 text-accent'
-          : locked
-            ? 'bg-warning/8 text-warning/70'
-            : 'bg-elevated/60 text-muted/70'
+          : unsupported
+            ? 'bg-elevated/40 text-muted/40'
+            : locked
+              ? 'bg-warning/8 text-warning/70'
+              : 'bg-elevated/60 text-muted/70'
         const title = servingNow
           ? `正在提供「${cap.label}」${paid ? ' · 积分计费' : ''}`
-          : locked
-            ? `TickFlow 需 ${tierReqText(cap.tf_tier)} · 当前档位未解锁`
-            : `已适配「${cap.label}」${paid ? ' · 积分计费' : ''}`
+          : unsupported
+            ? `TickFlow 不提供「${cap.label}」, 仅插件提供`
+            : locked
+              ? `TickFlow 需 ${tierReqText(cap.tf_tier)} · 当前档位未解锁`
+              : `已适配「${cap.label}」${paid ? ' · 积分计费' : ''}`
         return (
           <span
             key={cap.id}
@@ -1329,6 +1347,8 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
                       <span className="w-[52px] text-right text-[10px] text-bear inline-flex items-center justify-end gap-0.5 shrink-0">
                         <Check className="h-2.5 w-2.5" />可用
                       </span>
+                    ) : cap.tf_tier == null ? (
+                      <span className="w-[52px] text-right text-[10px] text-muted/60 shrink-0">仅插件</span>
                     ) : (
                       <span className="w-[52px] text-right text-[10px] text-warning/80 shrink-0">未解锁</span>
                     )}

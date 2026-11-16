@@ -40,6 +40,7 @@ from app.market_time import CN_TZ, cn_today
 from app.parquet import ENRICHED_STORAGE_SCHEMA, parquet_glob, scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
+from app.services.timeshare import TIMESHARE_DIR
 from app.startup_diagnostics import startup_phase
 
 logger = logging.getLogger(__name__)
@@ -1916,7 +1917,7 @@ class KlineRepository:
         symbols 为空 = 该日全部标的。分时不走复权投影 (原始价口径, 见
         services/timeshare 模块说明), 列形状也与分钟K不同, 所以独立分区。
         """
-        part = self.store.data_dir / "kline_timeshare" / f"date={trade_date.isoformat()}" / "part.parquet"
+        part = self.store.data_dir / TIMESHARE_DIR / f"date={trade_date.isoformat()}" / "part.parquet"
         if not Path(part).exists():
             return pl.DataFrame()
         try:

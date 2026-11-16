@@ -141,13 +141,14 @@ const TIER_STYLE: Record<string, TierStyle> = {
   },
 }
 
-/** 从档位 label 提取基础档位名(小写): "Expert +" → "expert" */
-export function tierBaseName(label: string): string {
-  return (label.split(' ')[0] ?? '').split('+')[0].trim().toLowerCase()
+/** 从档位 label 提取基础档位名(小写): "Expert +" → "expert"。
+ *  label 可能为 null (能力在 TickFlow 结构性不提供, 见 CAPABILITY_REGISTRY.tf_tier)。 */
+export function tierBaseName(label?: string | null): string {
+  return (label ?? '').split(' ')[0].split('+')[0].trim().toLowerCase()
 }
 
 /** 返回档位完整样式 */
-export function tierStyle(label: string): TierStyle {
+export function tierStyle(label?: string | null): TierStyle {
   return TIER_STYLE[tierBaseName(label)] ?? TIER_STYLE.free
 }
 

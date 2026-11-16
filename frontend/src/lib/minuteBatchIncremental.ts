@@ -1,5 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query'
-import { api, type MinuteKlineRow } from '@/lib/api'
+import { api, type CapabilityMatrix, type MinuteKlineRow } from '@/lib/api'
 import { getMinuteBatchChunkSize } from '@/lib/klineBatchLimits'
 import { cnToday } from './kline'
 import { QK } from '@/lib/queryKeys'
@@ -145,24 +145,31 @@ export async function fetchMinuteBatchIncremental(
   // 分时优先: 当前可见标的补一次当日分时 (批量端点), 按 symbol 覆盖分钟K序列 —
   // 分时行同样满足 MinuteKlineRow 形状, 且多带 avg_price (均价线用真实值)。
   // 端点对无分时的标的省略键, 那些标的自动画分钟K; 失败只降级, 不影响分钟K。
-  const timeshare = await fetchTimesharePatch(symbols)
-  if (timeshare) data = { ...data, ...timeshare }
+  // 分时源明确不可用 (未装插件/未配置) 时跳过这次请求: 矩阵由 Layout 常驻缓存,
+  // 缓存缺失 (旧后端/测试) 时按可用来试, 保持原行为。
+  const usable = qc.getQueryData<CapabilityMatrix>(QK.capabilityMatrix)
+    ?.capabilities.find(cap => cap.id === 'timeshare')?.usable
+  const patch = usable === false ? null : await fetchTimesharePatch(symbols)
+  if (patch) data = { ...data, ...patch }
 
   for (const sym of symbols) _lastTouch.set(sym, (_touchSeq += 1))
   return { data: pruneMinuteCache(data, symbols, _lastTouch, MINUTE_CACHE_MAX_SYMBOLS) }
 }
 
-/** 当日分时批量补丁: 分时源未配置/请求失败返回 null (调用方保留分钟K序列)。 */
+/** 当日分时批量补丁: 与分钟K同一分块上限 (超限后端 400 → 整表静默回落分钟K);
+ *  某块失败只降级该块 (那些标的保留分钟K序列)。 */
 async function fetchTimesharePatch(symbols: string[]): Promise<MinuteBatchData | null> {
   if (!symbols.length) return null
-  try {
-    const resp = await api.timeshare(symbols)
-    const out: MinuteBatchData = {}
-    for (const [sym, rows] of Object.entries(resp.data ?? {})) {
-      if (rows.length) out[sym] = rows
+  const out: MinuteBatchData = {}
+  for (const part of chunk(symbols, getMinuteBatchChunkSize())) {
+    try {
+      const resp = await api.timeshare(part)
+      for (const [sym, rows] of Object.entries(resp.data ?? {})) {
+        if (rows.length) out[sym] = rows
+      }
+    } catch {
+      // 该块降级: 不写 out, 轮询下一轮自然重试
     }
-    return out
-  } catch {
-    return null
   }
+  return Object.keys(out).length ? out : null
 }
