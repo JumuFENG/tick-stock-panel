@@ -46,6 +46,12 @@ describe('registry integrity', () => {
     const types = DEFAULT_LAYOUT.map(it => it.t)
     expect(new Set(types).size).toBe(types.length)
   })
+  it('资金流默认在大盘指标同一行的左侧', () => {
+    const fund = DEFAULT_LAYOUT.find(it => it.t === 'fund-flow')!
+    const kpi = DEFAULT_LAYOUT.find(it => it.t === 'kpi')!
+    expect(fund.y).toBe(kpi.y)
+    expect(fund.x + fund.w).toBeLessThanOrEqual(kpi.x)
+  })
   it('ext-link widget is registered and built-ins are single-instance set', () => {
     expect(isKnownWidgetType('ext-link')).toBe(true)
     expect(WIDGET_DEFS.filter(d => d.id === 'ext-link')).toHaveLength(1)

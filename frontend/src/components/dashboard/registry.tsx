@@ -184,6 +184,17 @@ function AmountKpiSub({ amount }: { amount: OverviewMarket['amount'] }) {
   )
 }
 
+/** 资金流 — 成交额从大盘指标迁入; 主力净流入暂无数据源, 先占位 */
+function FundFlowWidget({ ctx }: { ctx: WidgetCtx }) {
+  const { amount } = ctx.data
+  return (
+    <div className="grid h-full grid-cols-2 gap-1">
+      <KpiCell label="成交额" value={<>{fmtBigNum(amount.total)}<AmountDelta amount={amount} /></>} sub={`均额 ${fmtBigNum(amount.avg)}`} />
+      <KpiCell label="主力净流入" value="--" sub="暂无数据" />
+    </div>
+  )
+}
+
 function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
   const { data, hasDepth, isSealedDegrade, sealedReady } = ctx
   const strongUp = data.breadth.strong_up ?? 0
@@ -194,7 +205,7 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
   const topStocks = (highestTier?.stocks ?? []).filter(stock => stock.symbol).slice(0, 3)
   const highestBoards = `${data.limit.max_boards || 0}板`
   return (
-    <div className="grid h-full grid-cols-3 gap-1 xl:grid-cols-5">
+    <div className="grid h-full grid-cols-3 gap-1 xl:grid-cols-4">
       <KpiCell label="强势 / 弱势" value={<><span className="text-bull">{strongUp}</span><span className="text-muted">/</span><span className="text-bear">{strongDown}</span></>} sub="涨跌 ≥3%" />
       <KpiCell
         label={<span className="inline-flex items-center gap-1">涨停 / 跌停<SealedBadge degraded={isSealedDegrade} hasDepth={hasDepth} isHistorical={false} sealedReady={sealedReady} sealedCountsUp={{ real: data.limit.limit_up, fake: data.limit.fake_up ?? 0, pending: 0 }} sealedCountsDown={{ real: data.limit.limit_down, fake: data.limit.fake_down ?? 0, pending: 0 }} rawUp={data.limit.limit_up + (data.limit.fake_up ?? 0)} rawDown={data.limit.limit_down + (data.limit.fake_down ?? 0)} invalidateKeys={['overview-market', 'limit-ladder']} /></span>}
@@ -282,6 +293,10 @@ export const WIDGET_DEFS: WidgetDef[] = [
         {ctx.data.indices.map(item => <IndexTicker key={item.symbol} item={item} />)}
       </div>
     ),
+  },
+  {
+    id: 'fund-flow', label: '资金流', icon: Coins, minW: 2, minH: 2, defW: 4, defH: 2,
+    render: ctx => <FundFlowWidget ctx={ctx} />,
   },
   {
     id: 'kpi', label: '大盘指标', icon: BarChart3, minW: 6, minH: 2, defW: 12, defH: 2,
@@ -417,7 +432,8 @@ export function minSizeOf(t: WidgetType): { w: number; h: number } {
  * 导致「恢复默认」的 JSON 等值判断永不成立、每次都落 blob 而非 null。 */
 export const DEFAULT_LAYOUT: DashboardItem[] = [
   { i: 'indices', t: 'indices', x: 0, y: 0, w: 12, h: 2 },
-  { i: 'kpi', t: 'kpi', x: 0, y: 2, w: 12, h: 2 },
+  { i: 'fund-flow', t: 'fund-flow', x: 0, y: 2, w: 4, h: 2 },
+  { i: 'kpi', t: 'kpi', x: 4, y: 2, w: 8, h: 2 },
   { i: 'distribution', t: 'distribution', x: 0, y: 4, w: 3, h: 8 },
   { i: 'radar', t: 'radar', x: 3, y: 4, w: 3, h: 8 },
   { i: 'trend', t: 'trend', x: 6, y: 4, w: 3, h: 8 },
