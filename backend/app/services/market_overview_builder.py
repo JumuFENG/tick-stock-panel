@@ -22,7 +22,8 @@ from typing import Any
 import polars as pl
 
 from app.config import settings
-from app.services import market_amount
+from app.market_time import cn_today
+from app.services import eastmoney, market_amount
 from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
 from app.services.screener import ScreenerService
@@ -468,6 +469,8 @@ def build_market_overview(
             "indices": indices,
             "breadth": {"total": 0, "up": 0, "down": 0, "flat": 0, "up_pct": 0, "down_pct": 0},
             "amount": {"total": 0, "avg": 0},
+            "main_net_inflow": None,
+            "amount_prediction": None,
             "boards": [],
             "limit": {"limit_up": 0, "broken": 0, "failed": 0, "limit_down": 0, "max_boards": 0, "tiers": []},
             "distribution": [],
@@ -518,6 +521,22 @@ def build_market_overview(
         prev_amount = market_amount.observe(
             settings.data_dir, total_amount, bool(status.get("is_trading_hours"))
         )
+
+    # 东财盘中修正: 成交额与昨同刻都取东财快照 (同源口径, 不与本地混算);
+    # 快照缺失/过期则沿用上面的本地计算。仅实时最新请求生效, 历史复盘不修正。
+    main_net_inflow: float | None = None
+    amount_prediction: float | None = None
+    if not explicit_as_of:
+        em = eastmoney.correction_for(cn_today())
+        if em:
+            em_total = _finite(em.get("total"))
+            if em_total and em_total > 0:
+                total_amount = em_total
+                avg_amount = total_amount / total if total else 0
+                # 与东财总额同源才显示对比; 拿不到昨同刻就不显示, 不与本地采样混算
+                prev_amount = _finite(em.get("prev_same_time"))
+            main_net_inflow = _finite((em.get("flow") or {}).get("total"))
+            amount_prediction = _finite(em.get("amount_prediction"))
 
     pct_values = [_finite(r.get("change_pct")) for r in rows]
     pct_values = [v for v in pct_values if v is not None]
@@ -671,6 +690,8 @@ def build_market_overview(
             "strong_down": strong_down,
         },
         "amount": {"total": total_amount, "avg": avg_amount, "prev_same_time": prev_amount},
+        "main_net_inflow": main_net_inflow,
+        "amount_prediction": amount_prediction,
         "boards": boards,
         "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down},
         "distribution": _pct_band_rows(rows, fake_up_symbols, fake_down_symbols),

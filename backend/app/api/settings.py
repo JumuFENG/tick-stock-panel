@@ -656,6 +656,7 @@ def get_preferences() -> dict:
         "minute_sync_segment_days": preferences.get_minute_sync_segment_days(),
         "minute_refresh_enabled": preferences.get_minute_refresh_enabled(),
         "minute_refresh_interval": preferences.get_minute_refresh_interval(),
+        "eastmoney_poll_interval": preferences.get_eastmoney_poll_interval(),
         "daily_data_provider": preferences.get_daily_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
         "minute_data_provider": preferences.get_minute_data_provider(),
@@ -1389,6 +1390,7 @@ class RealtimeMonitorConfigIn(BaseModel):
     # 盘中分钟增量落盘 (Expert 专有) — 交易时段常驻服务, 归实时监控配置
     minute_refresh_enabled: bool | None = None
     minute_refresh_interval: int | None = None
+    eastmoney_poll_interval: int | None = None
     monitor_ext_fields: dict | None = None
 
 

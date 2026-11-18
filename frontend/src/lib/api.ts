@@ -599,6 +599,10 @@ export interface OverviewMarket {
     strong_down?: number
   }
   amount: { total: number; avg: number; prev_same_time?: number | null }
+  /** 沪深主力净流入(元); 东财轮询快照, 无数据为 null */
+  main_net_inflow?: number | null
+  /** 东财预测全天成交额(元, 沪深京); 不落盘, 未登录/非交易时段为 null */
+  amount_prediction?: number | null
   boards: { board: string; count: number; up: number; down: number; up_pct: number; amount: number }[]
   limit: { limit_up: number; broken: number; failed: number; limit_down: number; max_boards: number; seal_rate?: number; tiers: { boards: number; count: number; stocks?: { symbol: string; name?: string; amount?: number }[] }[]; sealed_ready?: boolean; fake_up?: number; fake_down?: number }
   distribution: { label: string; range: string; count: number; pct: number }[]
@@ -2564,6 +2568,8 @@ export interface Preferences {
   minute_sync_segment_days: number
   minute_refresh_enabled: boolean
   minute_refresh_interval: number
+  /** 东财成交额/主力净流入轮询间隔(秒), 范围 60–600, 默认 180 */
+  eastmoney_poll_interval: number
   daily_data_provider?: string
   adj_factor_provider?: string
   minute_data_provider?: string

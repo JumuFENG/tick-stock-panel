@@ -5,6 +5,7 @@ import {
   Wifi,
   Flame,
   Zap,
+  Coins,
   Webhook,
   ChevronDown,
 } from 'lucide-react'
@@ -61,6 +62,9 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   // 盘中分钟增量 (Expert 专有): 间隔 (秒), 与后端 [3,120] clamp 对齐; 默认 6
   const minuteRefreshInterval = prefs?.minute_refresh_interval ?? 6
   const [minuteRefreshIntervalDraft, setMinuteRefreshIntervalDraft] = useState(minuteRefreshInterval)
+  // 东财资金流轮询间隔 (秒), 与后端 [60,600] clamp 对齐; 默认 180 (3 分钟)
+  const eastmoneyInterval = prefs?.eastmoney_poll_interval ?? 180
+  const [eastmoneyIntervalDraft, setEastmoneyIntervalDraft] = useState(eastmoneyInterval)
   // 盘中增量服务状态 (15s 轮询; 无服务时 available=false)
   const refreshStatus = useQuery({
     queryKey: ['minute-refresh-status'],
@@ -367,6 +371,20 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
     return () => window.clearTimeout(t)
   }, [minuteRefreshIntervalDraft, minuteRefreshInterval, save])
 
+  // 东财轮询间隔: 服务端值变化时同步本地草稿
+  useEffect(() => {
+    setEastmoneyIntervalDraft(eastmoneyInterval)
+  }, [eastmoneyInterval])
+
+  // 东财轮询间隔: 草稿与已保存值不同时, 2s 防抖落库
+  useEffect(() => {
+    if (eastmoneyIntervalDraft === eastmoneyInterval) return
+    const t = window.setTimeout(() => {
+      save({ eastmoney_poll_interval: eastmoneyIntervalDraft })
+    }, 2000)
+    return () => window.clearTimeout(t)
+  }, [eastmoneyIntervalDraft, eastmoneyInterval, save])
+
   return (
     <HighlightContext.Provider value={highlight ?? ''}>
     <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-6 max-w-5xl">
@@ -523,6 +541,36 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
                 {rs.last_error ? ` · ${rs.last_error}` : ''}
               </div>
             )}
+          </div>
+        </Card>
+
+        {/* 东财资金流: 成交额修正 + 主力净流入, 公开接口限流严格 → 间隔远大于分钟增量 */}
+        <Card icon={Coins} title="东财资金流" anchor="eastmoney-poll">
+          <p className="text-xs text-secondary mb-3">
+            盘中按间隔拉取东财公开接口, 修正看板成交额「较昨日同刻」并更新主力净流入; 收盘后保存当日分时数据。东财限流严格, 间隔请勿调得过小。
+          </p>
+          <div className="flex items-center justify-between gap-4 py-1">
+            <div className="min-w-0">
+              <div className="text-sm text-foreground">轮询间隔</div>
+              <div className="text-[11px] text-muted">仅交易时段轮询, 非交易时段不请求</div>
+            </div>
+            <span className="text-[11px] font-mono text-foreground shrink-0 tabular-nums">
+              {eastmoneyIntervalDraft >= 60 && eastmoneyIntervalDraft % 60 === 0 ? `${eastmoneyIntervalDraft / 60}m` : `${eastmoneyIntervalDraft}s`}
+            </span>
+          </div>
+          <div className="flex items-center gap-3 mt-2">
+            <input
+              type="range"
+              min={60}
+              max={600}
+              step={60}
+              value={eastmoneyIntervalDraft}
+              onChange={(e) => setEastmoneyIntervalDraft(parseInt(e.target.value, 10))}
+              className="flex-1 h-1 accent-accent cursor-pointer"
+            />
+            <span className="text-[10px] text-muted shrink-0">
+              {eastmoneyIntervalDraft !== eastmoneyInterval ? '2秒后保存' : '1m — 10m'}
+            </span>
           </div>
         </Card>
 

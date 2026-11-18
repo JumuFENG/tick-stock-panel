@@ -12,7 +12,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowUpRight, BarChart3, BellRing, Flame, Gauge, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
 import { api, type AlertEvent, type OverviewMarket } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { fmtBigNum } from '@/lib/format'
+import { fmtBigNum, priceColorClass } from '@/lib/format'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import type { DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { CORE_INDEXES } from '@/components/Layout'
@@ -184,13 +184,27 @@ function AmountKpiSub({ amount }: { amount: OverviewMarket['amount'] }) {
   )
 }
 
-/** 资金流 — 成交额从大盘指标迁入; 主力净流入暂无数据源, 先占位 */
+/** 资金流 — 成交额(含东财预测值) + 主力净流入 (东财轮询快照; 无数据显示 --) */
 function FundFlowWidget({ ctx }: { ctx: WidgetCtx }) {
-  const { amount } = ctx.data
+  const { amount, main_net_inflow: net, amount_prediction: pred } = ctx.data
   return (
     <div className="grid h-full grid-cols-2 gap-1">
-      <KpiCell label="成交额" value={<>{fmtBigNum(amount.total)}<AmountDelta amount={amount} /></>} sub={`均额 ${fmtBigNum(amount.avg)}`} />
-      <KpiCell label="主力净流入" value="--" sub="暂无数据" />
+      <KpiCell
+        label="成交额"
+        value={<>
+          {fmtBigNum(amount.total)}
+          <AmountDelta amount={amount} />
+          <span title="东财预测全天成交额 (沪深京, 不落盘)" className="ml-1 whitespace-nowrap text-[10px] font-normal text-muted">
+            预测 {pred == null ? '--' : fmtBigNum(pred)}
+          </span>
+        </>}
+        sub={`均额 ${fmtBigNum(amount.avg)}`}
+      />
+      <KpiCell
+        label="主力净流入"
+        value={net == null ? '--' : <span className={priceColorClass(net)}>{net >= 0 ? '+' : '-'}{fmtBigNum(Math.abs(net))}</span>}
+        sub={net == null ? '暂无数据' : '沪深 · 东财'}
+      />
     </div>
   )
 }

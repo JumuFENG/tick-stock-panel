@@ -279,6 +279,16 @@ async def _application_lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("minute_refresh init failed: %s", e)
 
+    # 东财资金流统一轮询 (成交额修正 + 主力净流入 + 收盘分时落盘): 单线程, 间隔偏好热生效
+    try:
+        from app.services.eastmoney import EastMoneyService
+
+        eastmoney = EastMoneyService(store.data_dir)
+        app.state.eastmoney = eastmoney
+        eastmoney.start()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("eastmoney poll init failed: %s", e)
+
     # 停机缺口自检: 延迟后台扫描, 发现最近交易日的盘中快照/缺口时自动创建
     # 修复任务 (盘中停机→次日开实时场景, 不修则坏数据被"只刷今天"分支永久留存)
     try:
@@ -542,6 +552,9 @@ async def _application_lifespan(app: FastAPI):
         mrs = getattr(app.state, "minute_refresh", None)
         if mrs:
             mrs.stop()
+        em = getattr(app.state, "eastmoney", None)
+        if em:
+            em.stop()
         # webhook/系统通知投递线程池: 放弃排队投递并关闭, 避免通知静默丢失在 daemon 线程里
         from app.services.quote_service import shutdown_delivery_executors
 

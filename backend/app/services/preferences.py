@@ -320,6 +320,20 @@ def get_minute_refresh_interval() -> int:
     )
 
 
+# ===== 东财资金流轮询 (公开接口限流严格, 间隔须远大于分钟增量) =====
+
+_EASTMONEY_POLL_INTERVAL_MIN = 60
+_EASTMONEY_POLL_INTERVAL_MAX = 600
+
+
+def get_eastmoney_poll_interval() -> int:
+    """东财成交额/主力净流入轮询间隔(秒)。默认 180,范围 [60, 600]。"""
+    return max(
+        _EASTMONEY_POLL_INTERVAL_MIN,
+        min(_EASTMONEY_POLL_INTERVAL_MAX, int(load().get("eastmoney_poll_interval", 180))),
+    )
+
+
 # ===== 数据源选择 (默认 TickFlow；第一阶段仅日K切换入口) =====
 
 _ALLOWED_DATA_PROVIDERS = {"tickflow"}
@@ -1423,6 +1437,11 @@ def set_realtime_monitor_config(cfg: dict) -> dict:
         updates["minute_refresh_interval"] = max(
             _MINUTE_REFRESH_INTERVAL_MIN,
             min(_MINUTE_REFRESH_INTERVAL_MAX, int(cfg["minute_refresh_interval"])))
+    if "eastmoney_poll_interval" in cfg:
+        # clamp 到 [60, 600], 与 getter 一致, 防前端传越界值
+        updates["eastmoney_poll_interval"] = max(
+            _EASTMONEY_POLL_INTERVAL_MIN,
+            min(_EASTMONEY_POLL_INTERVAL_MAX, int(cfg["eastmoney_poll_interval"])))
     if "monitor_ext_fields" in cfg:
         raw = cfg["monitor_ext_fields"] or {}
         updates["monitor_ext_fields"] = {
@@ -1445,6 +1464,7 @@ def get_realtime_monitor_config() -> dict:
         "minute_intraday_refresh_interval": get_minute_intraday_refresh_interval(),
         "minute_refresh_enabled": get_minute_refresh_enabled(),
         "minute_refresh_interval": get_minute_refresh_interval(),
+        "eastmoney_poll_interval": get_eastmoney_poll_interval(),
         "monitor_ext_fields": get_monitor_ext_fields(),
     }
 
