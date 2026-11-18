@@ -100,6 +100,8 @@ class DepthService:
 
     def boot_check(self) -> None:
         """启动补跑: 优先恢复已有定版 parquet; 仅在当日收盘后且未定版时补跑 finalize。"""
+        if not self._correction_enabled():
+            return
         if not self._has_capability():
             logger.info("depth sealed: %s 不可用, 跳过启动补跑", self._capability_label())
             return
@@ -371,6 +373,8 @@ class DepthService:
 
     def finalize(self) -> None:
         """盘后定版: 拉一次 + 落盘。"""
+        if not self._correction_enabled():
+            return
         if not self._has_capability():
             return
         self._fetch_and_seal(persist=True)
@@ -439,6 +443,8 @@ class DepthService:
         ready: sealed 数据是否就绪(False→降级标识)
         age: 距上次拉取秒数(盘后定版为 None)
         """
+        if not self._correction_enabled():
+            return {}
         # 内存缓存(sealed 数据对应的交易日 = target_date 时才用)
         if self._sealed_date and target_date == self._sealed_date and self._sealed_ready and self._sealed_cache:
             return self._read_from_memory(is_down)
@@ -493,6 +499,8 @@ class DepthService:
 
     def is_sealed_ready(self, target_date: date) -> bool:
         """sealed 数据是否就绪(供前端降级判定)。"""
+        if not self._correction_enabled():
+            return False
         # 内存缓存对应的数据日 == 查询日 → 看内存就绪状态
         if self._sealed_date and target_date == self._sealed_date:
             return self._sealed_ready
@@ -644,6 +652,12 @@ class DepthService:
     # ================================================================
     # 工具
     # ================================================================
+
+    @staticmethod
+    def _correction_enabled() -> bool:
+        """「启用真假板修正」关闭时不做真假判定, 只保留价格触板信号。"""
+        from app.services import preferences
+        return preferences.get_limit_ladder_monitor_enabled()
 
     def _has_capability(self) -> bool:
         """五档能力是否可用 — 以【生效源】为准, 与取数路径 (_call_depth_batch) 同口径。

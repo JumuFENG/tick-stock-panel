@@ -72,6 +72,8 @@ const queryClient = new QueryClient({
     queries: {
       staleTime: 5_000,           // 5s 内复用,与 §4.2 Repository 不变量一致
       refetchOnWindowFocus: false,
+      // 标签页隐藏不是停轮询的理由: 页面没关就继续后台刷新。
+      refetchIntervalInBackground: true,
       retryDelay: (attempt, error) => retryDelay(attempt, error instanceof ApiError ? error.retryAfterMs : undefined),
     },
     mutations: {

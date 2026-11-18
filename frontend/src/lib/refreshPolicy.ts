@@ -1,22 +1,11 @@
-import { useSyncExternalStore } from 'react'
 import type { ScreenerCachedSummary } from './api'
-
-function subscribeVisibility(listener: () => void) {
-  document.addEventListener('visibilitychange', listener)
-  return () => document.removeEventListener('visibilitychange', listener)
-}
-
-export function useDocumentVisible(): boolean {
-  return useSyncExternalStore(subscribeVisibility, () => document.visibilityState !== 'hidden', () => true)
-}
 
 // Sample once per window: changing the interval on every render resets Query's
 // timer, so frequent quote updates can indefinitely postpone the next poll.
 const pollingWindowJitter = Math.random()
 
 /** SSE drives updates; periodic reads remain a fallback for missed notifications. */
-export function pollingInterval(baseMs: number, live: boolean, visible: boolean, random = () => pollingWindowJitter): number | false {
-  if (!visible) return false
+export function pollingInterval(baseMs: number, live: boolean, random = () => pollingWindowJitter): number {
   return Math.round((live ? Math.max(60_000, baseMs) : baseMs) * (1 + random() * 0.1))
 }
 

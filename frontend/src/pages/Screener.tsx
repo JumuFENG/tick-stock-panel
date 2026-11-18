@@ -12,7 +12,7 @@ import { toast } from '@/components/Toast'
 import { usePreferences, useCapabilities, useQuoteStatus } from '@/lib/useSharedQueries'
 import { useWatchlistBatchAdd } from '@/lib/useSharedMutations'
 import { QK } from '@/lib/queryKeys'
-import { pendingStrategyIds, pollingInterval, useDocumentVisible } from '@/lib/refreshPolicy'
+import { pendingStrategyIds, pollingInterval } from '@/lib/refreshPolicy'
 import { useQuoteStreamStatus } from '@/lib/useQuoteStream'
 import { storage } from '@/lib/storage'
 import { PageHeader } from '@/components/PageHeader'
@@ -282,12 +282,13 @@ export function Screener() {
   //
   // 明细接口会用同日行情覆盖展示价格。SSE 正常时低频兜底，断开时盘中恢复轮询。
   const quoteStatus = useQuoteStatus()
-  const documentVisible = useDocumentVisible()
   const streamStatus = useQuoteStreamStatus()
+  const inTradingSession = quoteStatus.data?.is_trading_hours !== false
+  // 后台标签页也持续轮询, 不用 visibility 作为暂停条件
   const resultPollInterval = pollingInterval(
-    quoteStatus.data?.is_trading_hours !== false ? 6_000 : 60_000,
+    inTradingSession ? 6_000 : 60_000,
     prefs?.realtime_quotes_enabled === true && streamStatus === 'connected',
-    documentVisible,
+    true,
   )
   const summaryQuery = useQuery({
     queryKey: QK.screenerSummaryForDate(asOf, pendingRun?.taskId),
@@ -295,7 +296,7 @@ export function Screener() {
     meta: { historicalScreener: historical },
     placeholderData: (previous, query) => query?.queryKey[2] === asOf ? previous : undefined,
     enabled: assetType === 'stock' && !!asOf,
-    refetchInterval: pendingRun ? pollingInterval(2000, false, documentVisible) : false,
+    refetchInterval: pendingRun ? pollingInterval(2000, false) : false,
   })
 
   const fullCachedQuery = useQuery({
@@ -792,12 +793,12 @@ export function Screener() {
   const intradayAutoRefresh = !historical && intradayRefreshEnabled && realtimeRunning
   const minuteBatch = useMinuteBatchQuery(intradayRequestSymbols, {
     // 共享增量缓存; 切换列表时立即补拉当前标的, 不依赖轮询是否开启。
-    enabled: intradayVisible && documentVisible && !!candleDate,
+    enabled: intradayVisible && !!candleDate,
     date: candleDate || undefined,
     preferLocal: fullMinuteHealthy || !hasMinuteBatch,
     // 仅当开启分时刷新偏好 且 盘中实时行情运行时 才轮询 (省 rpm)
     refetchInterval: intradayAutoRefresh
-      ? pollingInterval(intradayRefreshInterval * 1000, false, documentVisible) : false,
+      ? pollingInterval(intradayRefreshInterval * 1000, false) : false,
   })
   const minuteData = intradayVisible ? (minuteBatch.data?.data ?? {}) : {}
   function minuteEmptyLabel(symbol: string) {
@@ -856,7 +857,7 @@ export function Screener() {
     // 分钟筛选视图下不跑日线缓存 (切回 全部/日线 视图时本 effect 会重新评估)
     // 与分钟 runAll 互斥: 后端并发 run_all 会崩 Numba, 分钟在跑时先让路,
     // 其结束后 isPending 翻转, 本 effect 重新评估
-    if (!documentVisible || assetType !== 'stock' || tfFilter === '1m') return
+    if (assetType !== 'stock' || tfFilter === '1m') return
     if (runAllMinute.isPending) return
     if (!asOf || strategyPresets.length === 0 || !summaryQuery.isSuccess || runAll.isPending || dailyPoolIds.length === 0) return
     const runKey = `${asOf}|${dailyPoolIds.join(',')}`
@@ -870,12 +871,12 @@ export function Screener() {
     if (!screenerAutoRun) return
     runAllDateRef.current = runKey
     requestRunAll({ date: asOf, strategyIds: missingStrategyIds, ensure: true })
-  }, [documentVisible, asOf, strategyPresets.length, summaryQuery.isSuccess, dailyPoolIds, cacheCoversPool, missingStrategyIds, screenerAutoRun, assetType, tfFilter, runAll.isPending, runAllMinute.isPending, requestRunAll])
+  }, [asOf, strategyPresets.length, summaryQuery.isSuccess, dailyPoolIds, cacheCoversPool, missingStrategyIds, screenerAutoRun, assetType, tfFilter, runAll.isPending, runAllMinute.isPending, requestRunAll])
 
   // 分钟策略自动计算: 结果不落盘后缓存, 每次进入页面/池变化后异步跑一轮点亮卡片。
   // 与日线 runAll 串行 (并发 run_all 会崩 Numba); 分钟卡片不可见 (日线视图) 时不白算。
   useEffect(() => {
-    if (!documentVisible || assetType !== 'stock' || tfFilter === '1d') return
+    if (assetType !== 'stock' || tfFilter === '1d') return
     if (runAll.isPending || runAllPendingRef.current) return
     if (!asOf || strategyPresets.length === 0 || runAllMinute.isPending || minutePoolIds.length === 0) return
     const runKey = `${asOf}|${minutePoolIds.join(',')}|${assetType}`
@@ -884,7 +885,7 @@ export function Screener() {
     if (!screenerAutoRun) return
     minuteRunDateRef.current = runKey
     minuteMutate({ date: asOf, assetType, strategyIds: minutePoolIds })
-  }, [documentVisible, asOf, strategyPresets.length, minutePoolIds, screenerAutoRun, assetType, tfFilter, runAll.isPending, runAllMinute.isPending, minuteMutate])
+  }, [asOf, strategyPresets.length, minutePoolIds, screenerAutoRun, assetType, tfFilter, runAll.isPending, runAllMinute.isPending, minuteMutate])
 
   // 执行周期由策略自身声明决定: 日线走盘后缓存/单跑, 分钟走本地分钟K分区实时跑
   const run = useMutation({

@@ -50,7 +50,7 @@ function Probe({ symbols, date, polling = false, visible = true, renderTick = 0 
     enabled: visible,
     date,
     preferLocal: true,
-    refetchInterval: polling ? pollingInterval(100, false, visible) : false,
+    refetchInterval: polling ? pollingInterval(100, false) : false,
   })
   return <output data-tick={renderTick}>{symbols.map(symbol =>
     `${symbol}:${query.data?.data[symbol]?.length ?? 0}`).join(',')}</output>

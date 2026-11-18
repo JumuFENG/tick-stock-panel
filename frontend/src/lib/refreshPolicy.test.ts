@@ -2,11 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { createRevisionTracker, pendingStrategyIds, pollingInterval, retryDelay } from './refreshPolicy'
 
 describe('shared data refresh policy', () => {
-  it('keeps polling fallback, pauses hidden pages, and never polls faster than configured', () => {
-    expect(pollingInterval(6000, false, true, () => 0)).toBe(6000)
-    expect(pollingInterval(6000, true, true, () => 0)).toBe(60000)
-    expect(pollingInterval(6000, false, false)).toBe(false)
-    expect(pollingInterval(6000, false, true, () => 1)).toBe(6600)
+  it('keeps polling fallback regardless of page visibility and never polls faster than configured', () => {
+    expect(pollingInterval(6000, false, () => 0)).toBe(6000)
+    expect(pollingInterval(6000, true, () => 0)).toBe(60000)
+    expect(pollingInterval(6000, false, () => 1)).toBe(6600)
   })
   it('ignores duplicate revisions but accepts legacy events and server restarts', () => {
     const tracker = createRevisionTracker()
