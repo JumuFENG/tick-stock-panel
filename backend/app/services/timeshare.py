@@ -8,7 +8,7 @@
 生命周期 (与产品约定一致):
   - 只在需要画分时图时按需拉取, 且只拉最近交易日 (上游无历史分时);
   - 历史日期只读本地已落盘分区, 缺失就返回空 (上层回落分钟K合成);
-  - 盘中拉到的部分分时逐日累积, 收盘后由盘后管道 `complete_day` 补完当日。
+  - 盘中每轮拉到的是当日全天快照, 整体替换该 symbol 当日的旧行; 收盘后由盘后管道 `complete_day` 补完。
 
 失败语义: provider 不可用/请求失败只告警并返回已有本地数据, 不抛错 ——
 分时是图表的增强, 缺它时上层回落分钟K, 不能因此让请求 500。
@@ -143,10 +143,12 @@ def _fetch(symbols: list[str], asset_type: str) -> pl.DataFrame:
 
 
 def persist(repo, df: pl.DataFrame) -> int:
-    """分时落盘 (按 symbol+datetime 原子合并, 复用分钟K的写入实现)。
+    """分时落盘 (触及 symbol 当日旧行整体替换为本次全天快照, 复用分钟K的写入实现)。
 
-    分区写入是「读→合并→原子写」: 该端点跑在请求热路径 (表格批量/个股详情/指数
-    三处并发), 两个请求同时读写同一天分区会互相覆盖, 后写者用旧快照抹掉先写者的
+    上游 `get_timeshare` 无日期参数、恒返回最近交易日全天序列; 盘中逐轮重拉时按
+    (symbol, datetime) upsert 会让上游已删的点残留, 因此改为先删该 symbol 当日旧行
+    再写入。分区写入是「读→合并→原子写」: 该端点跑在请求热路径 (表格批量/个股详情/
+    指数三处并发), 两个请求同时读写同一天分区会互相覆盖, 后写者用旧快照抹掉先写者的
     symbol。串行化 (数据量小, 写一次克制) 比给整个分钟写入路径加锁影响面小。
     """
     from app.services.kline_sync import _write_minute_partition
@@ -154,7 +156,7 @@ def persist(repo, df: pl.DataFrame) -> int:
     if df.is_empty():
         return 0
     with _PERSIST_LOCK:
-        return _write_minute_partition(df, repo.store.data_dir / TIMESHARE_DIR)
+        return _write_minute_partition(df, repo.store.data_dir / TIMESHARE_DIR, replace_symbols=True)
 
 
 def _mark_empty(day: date, symbols: list[str]) -> None:
@@ -196,7 +198,7 @@ def ensure_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock"
     pending = [s for s in symbols if s not in done and not _recently_empty(day, s)]
     if not pending:
         return local
-    # 当日已有本地数据且未到收盘时, 逐轮覆盖式重拉(分时是累计序列, 拉全天后原子合并);
+    # 当日已有本地数据且未到收盘时, 逐轮覆盖式重拉(分时是全天快照, 拉全天后原子替换);
     # 盘中任意轮次都不跳过, 保证「正在看的分时图」始终贴近最新。
     fetched = _fetch(pending, asset_type)
     if fetched.is_empty():

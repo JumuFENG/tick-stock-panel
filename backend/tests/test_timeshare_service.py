@@ -1,7 +1,7 @@
 """分时服务 (services/timeshare) 契约测试。
 
-分时的三条硬约束: 只拉最近交易日 (历史日期不打上游)、按 (symbol, datetime)
-幂等合并、上游失败降级为「已有本地数据/空」而不是抛错。
+分时的三条硬约束: 只拉最近交易日 (历史日期不打上游)、触及 symbol 当日全天快照
+覆盖 (不残留上游已删的点)、上游失败降级为「已有本地数据/空」而不是抛错。
 """
 from __future__ import annotations
 
@@ -61,13 +61,30 @@ def test_persist_and_read_roundtrip(repo):
     assert timeshare.add_ohlc_from_close(out).row(0, named=True)["high"] == 10.0
 
 
-def test_persist_is_idempotent_and_upserts(repo):
+def test_persist_is_idempotent_and_replaces_day(repo):
     day = date(2026, 11, 13)
     timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0)]))
     timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 11.0), ("2026-11-13 09:32", 12.0)]))
     out = timeshare.read_day(repo, day, ["600519.SH"])
     assert out.height == 2  # 同键覆盖, 不重复追加
     assert out["close"].to_list() == [11.0, 12.0]
+    # 上游改小后的全天快照: 旧点被整体替换掉, 不再累加残留
+    timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 13.0)]))
+    out = timeshare.read_day(repo, day, ["600519.SH"])
+    assert out["close"].to_list() == [13.0]
+
+
+def test_ensure_day_reflects_shrunk_fetch(repo):
+    """盘中重拉若上游删点, 分时图读到的是替换后的快照, 不是旧的累加结果。"""
+    today = date(2026, 11, 13)
+    first = _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 09:32", 10.5)])
+    shrunk = _df("600519.SH", [("2026-11-13 09:31", 10.0)])
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "_fetch", side_effect=[first, shrunk]):
+        timeshare.ensure_day(repo, today, ["600519.SH"])
+        out = timeshare.ensure_day(repo, today, ["600519.SH"])
+    assert out["close"].to_list() == [10.0]
+    assert timeshare.read_day(repo, today, ["600519.SH"])["close"].to_list() == [10.0]
 
 
 def test_history_day_never_hits_provider(repo):
