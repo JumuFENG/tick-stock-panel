@@ -11,6 +11,26 @@ it('centers a falling index on yesterday close while covering the observed highs
   expect(scale.ticks[0].percent).toBeCloseTo(-scale.ticks[4].percent!)
 })
 
+it('bounds mode frames min(low, avg, prevClose)..max(high, avg, prevClose) with 0.5% padding', () => {
+  const scale = intradayScale([5059.65, 5160.75, 5128.90], 5211.79, 2, undefined, 'bounds')!
+  const pad = (5211.79 - 5059.65) * 0.005
+  expect(scale.range.min).toBeCloseTo(5059.65 - pad)
+  expect(scale.range.max).toBeCloseTo(5211.79 + pad)
+  expect(scale.centered).toBe(false)
+  expect(scale.ticks.some(tick => tick.price === 5211.79 && tick.percent === 0)).toBe(true)
+  expect(scale.ticks.at(-1)!.price).toBeCloseTo(5211.79 + pad)
+  // 均价并入 values 后, 超出 close 高低的均价会撑开量程, padding 按新跨度重算
+  const withAvg = intradayScale([5059.65, 5160.75, 5128.90, 5000, 5250], 5211.79, 2, undefined, 'bounds')!
+  const avgPad = (5250 - 5000) * 0.005
+  expect(withAvg.range.min).toBeCloseTo(5000 - avgPad)
+  expect(withAvg.range.max).toBeCloseTo(5250 + avgPad)
+})
+
+it('bounds mode keeps a zero-span range legible via minMove padding', () => {
+  const scale = intradayScale([10], 10, 2, undefined, 'bounds')!
+  expect(scale.range).toEqual({ min: 9.99, max: 10.01 })
+})
+
 it.each([[12, 13, 12.5], [7, 8, 7.5]])('uses the same symmetric range for a one-sided session: %j', (...prices) => {
   const scale = intradayScale(prices, 10)!
   expect(scale.range).toEqual({ min: 7, max: 13 })

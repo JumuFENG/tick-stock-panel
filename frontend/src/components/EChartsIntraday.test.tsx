@@ -77,6 +77,7 @@ it('shows daily OHLC by default, labels hovered minute, restores on exit and dat
   expect(host.textContent).not.toContain('11:20')
 })
 
+
 it('分时行缺成交量时 hover 显示 — 而不是崩溃', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -89,7 +90,6 @@ it('分时行缺成交量时 hover 显示 — 而不是崩溃', async () => {
   expect(host.textContent).toContain('09:30')
   expect(host.textContent).toContain('量—')
 })
-
 it('aggregates available minutes without inventing a missing opening price', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -140,12 +140,36 @@ it('single and multi-day index charts ignore stock VWAP and limit metadata when 
       expect(option.yAxis[0].min).toBeGreaterThan(5050)
       expect(option.yAxis[0].max).toBeLessThan(5170)
     } else {
-      expect(option.yAxis[0].min).toBeLessThanOrEqual(5059.65)
-      expect(option.yAxis[0].max).toBeGreaterThan(5211.79)
-      expect((option.yAxis[0].min + option.yAxis[0].max) / 2).toBeCloseTo(5211.79)
+      // 指数 Y 轴不按昨收对称展开: 框住 min(low, 昨收) .. max(high, 昨收) 再上下各加跨度 0.5%
+      const pad = (5211.79 - 5059.65) * 0.005
+      expect(option.yAxis[0].min).toBeCloseTo(5059.65 - pad)
+      expect(option.yAxis[0].max).toBeCloseTo(5211.79 + pad)
     }
     if (!multi) expect(option.series[0].markLine.data.map((line: any) => line.yAxis)).toEqual([5211.79])
   }
+})
+
+it('index with provider avg_price draws the average line; without it stays hidden', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()) }
+  const base = { datetime: '2026-11-13 09:31:00', open: 3659.712, high: 3659.712, low: 3659.712,
+    close: 3659.712, volume: 211376, amount: 77381783068 }
+  await act(async () => root.render(
+    <EChartsIntraday assetType="index" data={[base]} date="2026-11-13" prevClose={3660.0} />))
+  expect(host.textContent).not.toContain('均价')
+  expect(chart.setOption.mock.calls.at(-1)![0].series.some((s: any) => s.name?.includes('均价'))).toBe(false)
+
+  await act(async () => root.render(
+    <EChartsIntraday assetType="index" data={[{ ...base, avg_price: 3660.85 }]} date="2026-11-13" prevClose={3660.0} />))
+  // 均价来自 provider, 不是 7.7e10/2.1e5 的伪值
+  expect(host.textContent).toContain('3660.85')
+  const option = chart.setOption.mock.calls.at(-1)![0]
+  expect(option.series.some((s: any) => s.name?.includes('均价'))).toBe(true)
+  // 均价高于昨收时, 指数 Y 轴上界须覆盖 avg_high + 跨度 0.5% padding
+  expect(option.yAxis[0].max).toBeCloseTo(3660.85 + (3660.85 - 3659.712) * 0.005)
 })
 
 it('no_limit day: adaptive y-axis covers data far beyond the ±10% band', async () => {
@@ -207,4 +231,36 @@ it('listing day without prevClose anchors y-axis with scale, not zero', async ()
   expect(axis.min).toBeLessThan(15)
   expect(axis.max).toBeGreaterThan(57.8)
   expect(axis.scale).toBe(true)
+})
+
+it('fitWidth: 网格左右撑满且两侧刻度画进图内', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()) }
+  await act(async () => root.render(
+    <EChartsIntraday data={rows} assetType="index" prevClose={120} fitWidth />,
+  ))
+  const option = chart.setOption.mock.calls.at(-1)![0] as any
+  expect(option.grid.map((g: any) => [g.left, g.right])).toEqual([[0, 0], [0, 0]])
+  const [leftAxis, , rightAxis] = option.yAxis
+  expect(leftAxis.axisLabel.inside).toBe(true)
+  expect(leftAxis.axisLabel.align).toBe('left')
+  expect(rightAxis.axisLabel.inside).toBe(true)
+  expect(rightAxis.axisLabel.align).toBe('right')
+})
+
+it('横轴竖向网格线每半小时一条', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()) }
+  await act(async () => root.render(<EChartsIntraday data={rows} assetType="index" prevClose={120} />))
+  const option = chart.setOption.mock.calls.at(-1)![0] as any
+  const interval = option.xAxis[0].splitLine.interval
+  expect(interval(30, '10:00')).toBe(true)
+  expect(interval(31, '10:01')).toBe(false)
+  expect(interval(121, '13:00')).toBe(false)
 })

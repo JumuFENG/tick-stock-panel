@@ -120,9 +120,11 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
   }
 
   const limits = limitLinesActive && isValidPrice(prevClose) ? getLimitPrices(prevClose, priceLimit, assetType) : undefined
-  const mode = limits ? yMode : 'adaptive'
+  const mode = assetType === 'index' && isValidPrice(prevClose) ? 'bounds' : limits ? yMode : 'adaptive'
   const scale = intradayScale([
     ...closes, ...highs, ...lows,
+    // 指数 bounds 量程把均价线也纳入取值范围 (min/max 含 avg_low/avg_high)
+    ...(mode === 'bounds' ? avgData : []),
     ...(mode === 'limit' && limits ? [limits.limitDown, limits.limitUp] : []),
   ], prevClose, digits, limits ? { min: limits.limitDown, max: limits.limitUp } : undefined, mode)
   const yMin = scale?.range.min

@@ -7,7 +7,7 @@ export interface IntradayScale {
 
 /** 单日价格和百分比只从这一份量程转换；价格为原价，百分比为百分点。 */
 export function intradayScale(values: (number | null | undefined)[], reference?: number | null, precision = 2,
-  limitRange?: { min: number; max: number }, mode: 'adaptive' | 'limit' = 'adaptive'): IntradayScale | undefined {
+  limitRange?: { min: number; max: number }, mode: 'adaptive' | 'limit' | 'bounds' = 'adaptive'): IntradayScale | undefined {
   const prices = values.filter((value): value is number => value != null && Number.isFinite(value) && value > 0)
   if (!prices.length) return undefined
   const base = reference != null && Number.isFinite(reference) && reference > 0 ? reference : undefined
@@ -22,7 +22,13 @@ export function intradayScale(values: (number | null | undefined)[], reference?:
     range.min = Math.min(low, Math.max(range.min, limits.min))
     range.max = Math.max(high, Math.min(range.max, limits.max))
   }
-  if (base != null) {
+  if (mode === 'bounds' && base != null) {
+    // 指数不按昨收对称展开: 显示 [min(low, 昨收), max(high, 昨收)]，上下各加跨度 0.5% 的 padding。
+    // low/high 已含均价 (调用方把 avgData 并入 values)；零跨度时退回 minMove 保证量程非零。
+    const spanMin = Math.min(low, base), spanMax = Math.max(high, base)
+    const pad = Math.max((spanMax - spanMin) * 0.005, minMove)
+    range = { min: spanMin - pad, max: spanMax + pad }
+  } else if (base != null) {
     const limitSpan = limits ? Math.max(base - limits.min, limits.max - base) : undefined
     const minimum = Math.min(Math.max(base * 0.003, minMove * 2), limitSpan ?? Infinity)
     const half = Math.max(Math.abs(high - base), Math.abs(low - base), minimum)
