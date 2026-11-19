@@ -459,17 +459,15 @@ class QuoteService:
     def boot_check(self) -> None:
         """启动时检查 preferences，若 enabled 则自动启动。
 
-        none 档无实时行情权限:即使 preferences 标记为 enabled,
-        也不启动,并同步 preferences 为关闭(避免 UI 误显示已开启)。
+        能力不可用是**运行时状态**,不改写 preferences:写回 False 会永久覆盖用户选择,
+        能力恢复后(如下个交易日)仍需手动重开。UI 据 realtime_allowed 显示「不可用」。
         """
         from app.services import preferences
         if not self.is_realtime_allowed():
-            if preferences.get_realtime_quotes_enabled():
-                self._save_enabled(False)
             # 带生效源: 便于判断「该切哪个源」, 而不是只看到 TickFlow 档位
             from app.data_providers.capabilities import capability_gate
             _, label = capability_gate("realtime")
-            logger.info("实时行情未启动: %s 不可用", label)
+            logger.info("实时行情未启动: %s 不可用 (偏好保持, 能力恢复后自动生效)", label)
             return
         if preferences.get_realtime_quotes_enabled():
             self.start()

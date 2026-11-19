@@ -65,14 +65,18 @@ def test_logs_and_does_not_start_when_tier_disallows(monkeypatch, caplog):
     assert any("未启动" in m for m in msgs), f"档位不允许时必须留下可解析的日志行, 实际={msgs}"
 
 
-def test_demotes_preference_when_tier_disallows(monkeypatch):
-    """档位 none 且偏好为开 ⇒ 必须把偏好**同步写 False**(否则 UI 会误显示「已开启」)。"""
+def test_keeps_preference_when_tier_disallows(monkeypatch):
+    """档位 none 且偏好为开 ⇒ 不启动,但**不得改写偏好**(能力是运行时状态)。
+
+    盘后改代码重启恰好命中此分支: 旧的写回 False 会永久覆盖用户选择,
+    导致能力恢复后(下个交易日)仍需手动重开。UI 据 realtime_allowed 显示「不可用」。
+    """
     saved: list[dict] = []
     monkeypatch.setattr(preferences, "save", lambda updates: saved.append(updates))
     qs, started = _make(monkeypatch, tier_allowed=False, pref_enabled=True)
     qs.boot_check()
     assert started == [], "档位 none 时不应启动"
-    assert saved == [{"realtime_quotes_enabled": False}], f"应把偏好降级写回, 实际={saved}"
+    assert saved == [], f"不得把临时能力不可用写成永久关闭, 实际={saved}"
 
 
 @pytest.mark.xfail(
