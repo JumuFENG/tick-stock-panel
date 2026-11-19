@@ -49,6 +49,92 @@ def _df(symbol: str, closes: list[tuple[str, float]]) -> pl.DataFrame:
     )
 
 
+def test_correct_with_eastmoney_overrides_close_and_avg_by_hhmm():
+    """东财点位/均价按 HH:MM 覆盖 close/avg_price, 其余列与时间轴保留。"""
+    df = _df("000001.SH", [
+        ("2026-11-13 09:31", 10.0), ("2026-11-13 09:32", 10.5),
+        ("2026-11-13 09:33", 11.0),
+    ])
+    points = {"000001.SH": {"09:31": (30.0, 29.0), "09:33": (33.0, 32.0)}}
+    out = timeshare.correct_with_eastmoney(df, points)
+    assert out["close"].to_list() == [30.0, 10.5, 33.0]   # 09:32 无东财点, 沿用原值
+    assert out["avg_price"].to_list() == [29.0, 10.5, 32.0]
+    assert out["volume"].to_list() == [100.0, 100.0, 100.0]
+    assert out["datetime"].to_list() == df["datetime"].to_list()
+
+
+def test_correct_with_eastmoney_ignores_other_symbols_and_empty():
+    df = pl.concat([
+        _df("000001.SH", [("2026-11-13 09:31", 10.0)]),
+        _df("600519.SH", [("2026-11-13 09:31", 20.0)]),
+    ])
+    points = {"000001.SH": {"09:31": (30.0, 29.0)}}
+    out = timeshare.correct_with_eastmoney(df, points)
+    assert out.filter(pl.col("symbol") == "000001.SH")["close"].to_list() == [30.0]
+    assert out.filter(pl.col("symbol") == "600519.SH")["close"].to_list() == [20.0]
+    assert timeshare.correct_with_eastmoney(df, {}).equals(df)  # 失败: 原样返回
+
+
+def test_ensure_day_corrects_core_index_and_saves(repo):
+    today = date(2026, 11, 13)
+    fetched = _df("000001.SH", [("2026-11-13 09:31", 10.0)])
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "_fetch", return_value=fetched), \
+         patch("app.services.eastmoney.fetch_index_trends",
+               return_value={"09:31": (30.0, 29.0)}) as em:
+        out = timeshare.ensure_day(repo, today, ["000001.SH"], asset_type="index")
+    assert out["close"].to_list() == [30.0]
+    assert out["avg_price"].to_list() == [29.0]
+    # 修正后落盘, 其它读取方也拿到修正值
+    assert timeshare.read_day(repo, today, ["000001.SH"])["close"].to_list() == [30.0]
+    em.assert_called_once_with("1.000001", today)
+
+
+def test_ensure_day_non_core_does_not_hit_eastmoney(repo):
+    today = date(2026, 11, 13)
+    fetched = _df("600519.SH", [("2026-11-13 09:31", 10.0)])
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "_fetch", return_value=fetched), \
+         patch("app.services.eastmoney.fetch_index_trends") as em:
+        timeshare.ensure_day(repo, today, ["600519.SH"])
+    em.assert_not_called()
+
+
+def test_complete_day_skips_core_index_without_timeshare_rows(repo):
+    """请求里带了核心指数但上游没返回它的分时: 不为空拉东财 (不需要就不取)。"""
+    today = date(2026, 11, 13)
+    fetched = _df("600519.SH", [("2026-11-13 09:31", 10.0)])
+    with patch.object(timeshare, "_fetch", return_value=fetched), \
+         patch("app.services.eastmoney.fetch_index_trends") as em:
+        timeshare.complete_day(repo, today, ["600519.SH", "000001.SH"])
+    em.assert_not_called()
+
+
+def test_ensure_day_eastmoney_failure_keeps_original(repo):
+    today = date(2026, 11, 13)
+    fetched = _df("000001.SH", [("2026-11-13 09:31", 10.0)])
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "_fetch", return_value=fetched), \
+         patch("app.services.eastmoney.fetch_index_trends", return_value=None):
+        out = timeshare.ensure_day(repo, today, ["000001.SH"], asset_type="index")
+    assert out["close"].to_list() == [10.0]  # 东财失败: 保留原分时
+
+
+def test_complete_day_corrects_core_indices_once_and_saves(repo):
+    """收盘后核心指数拉一次东财并落盘修正后的分时。"""
+    today = date(2026, 11, 13)
+    fetched = _df("000001.SH", [
+        ("2026-11-13 09:31", 10.0), ("2026-11-13 15:00", 11.0),
+    ])
+    with patch.object(timeshare, "_fetch", return_value=fetched), \
+         patch("app.services.eastmoney.fetch_index_trends",
+               return_value={"09:31": (30.0, 29.0)}) as em:
+        assert timeshare.complete_day(repo, today, ["000001.SH"]) == 2
+    assert em.call_count == 1
+    out = timeshare.read_day(repo, today, ["000001.SH"])
+    assert out.filter(pl.col("datetime").dt.strftime("%H:%M") == "09:31")["close"].to_list() == [30.0]
+
+
 def test_persist_and_read_roundtrip(repo):
     day = date(2026, 11, 13)
     df = _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 09:32", 10.5)])

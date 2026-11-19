@@ -142,6 +142,52 @@ def _fetch(symbols: list[str], asset_type: str) -> pl.DataFrame:
         return pl.DataFrame()
 
 
+def correct_with_eastmoney(
+    df: pl.DataFrame,
+    points_by_symbol: dict[str, dict[str, tuple[float, float]]],
+) -> pl.DataFrame:
+    """按 (symbol, HH:MM) 用东财点位/均价覆盖 close/avg_price, 其余列与时间轴原样保留。
+
+    points_by_symbol 只含成功取数的核心指数; 未覆盖的标的或分钟沿用原分时值,
+    东财失败(空字典)时原样返回。
+    """
+    if df.is_empty() or not points_by_symbol:
+        return df
+    symbols = df["symbol"].to_list()
+    hhmm = df["datetime"].dt.strftime("%H:%M").to_list()
+    close = df["close"].to_list()
+    avg = df["avg_price"].to_list() if "avg_price" in df.columns else close
+    new_close: list[float] = []
+    new_avg: list[float] = []
+    for sym, stamp, c, a in zip(symbols, hhmm, close, avg, strict=True):
+        pair = points_by_symbol.get(sym, {}).get(stamp)
+        new_close.append(pair[0] if pair is not None else c)
+        new_avg.append(pair[1] if pair is not None else a)
+    return df.with_columns(
+        pl.Series("close", new_close),
+        pl.Series("avg_price", new_avg),
+    )
+
+
+def _fetch_core_index_points(
+    fetched: pl.DataFrame, day: date,
+) -> dict[str, dict[str, tuple[float, float]]]:
+    """仅对本轮实际取到分时的核心指数按需拉东财 trends2; 非核心/失败不入图。"""
+    from app.services import eastmoney
+
+    out: dict[str, dict[str, tuple[float, float]]] = {}
+    if fetched.is_empty() or "symbol" not in fetched.columns:
+        return out
+    for symbol in fetched["symbol"].unique().to_list():
+        secid = eastmoney.core_index_secid(symbol)
+        if not secid:
+            continue
+        points = eastmoney.fetch_index_trends(secid, day)
+        if points:
+            out[symbol] = points
+    return out
+
+
 def persist(repo, df: pl.DataFrame) -> int:
     """分时落盘 (触及 symbol 当日旧行整体替换为本次全天快照, 复用分钟K的写入实现)。
 
@@ -206,6 +252,7 @@ def ensure_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock"
             _mark_empty(day, pending)
         return local
     _clear_empty(day, pending)
+    fetched = correct_with_eastmoney(fetched, _fetch_core_index_points(fetched, day))
     persist(repo, fetched)
     return read_day(repo, day, symbols)
 
@@ -224,7 +271,9 @@ def complete_day(repo, day: date, symbols: list[str], *, asset_type: str = "stoc
         return 0
     # 负缓存按数据实际日期清: 调用方的 day 可能是周末/非交易日, 与盘中标记的键不同
     stamp = fetched["datetime"].dt.date().max() if "datetime" in fetched.columns else None
-    _clear_empty(stamp or day, symbols)
+    settled_day = stamp or day
+    _clear_empty(settled_day, symbols)
+    fetched = correct_with_eastmoney(fetched, _fetch_core_index_points(fetched, settled_day))
     return persist(repo, fetched)
 
 
