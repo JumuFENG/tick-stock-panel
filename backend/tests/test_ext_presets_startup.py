@@ -17,6 +17,7 @@ from pathlib import Path
 
 from app.services.ext_data import ExtConfigStore, PullConfig
 from app.services.ext_presets import (
+    _FACTORY_SCHEDULE_TIME,
     _RETIRED_FACTORY_PULLS,
     _concept_preset,
     _industry_preset,
@@ -33,6 +34,9 @@ def test_builtin_presets_ship_with_complete_pull() -> None:
         assert pull is not None, f"{preset.id} 出厂未带拉取配方"
         assert pull.url.startswith("https://"), f"{preset.id} 缺少第一级 URL"
         assert pull.response_path, f"{preset.id} 缺少响应路径"
+        assert pull.schedule_time == _FACTORY_SCHEDULE_TIME, (
+            f"{preset.id} 未设为每天固定时刻拉取 (间隔制会每次重启重拉成分股)"
+        )
         assert pull.auth and pull.auth.get("type") == "header", f"{preset.id} 缺少鉴权配置"
         # 凭据复用 fuyao 行情插件, 用户只需在一处填 Key
         assert pull.auth.get("key_ref") == "fuyao_api_key", f"{preset.id} 未复用 fuyao 凭据"
@@ -180,3 +184,56 @@ def test_ensure_builtin_presets_syncs_retired_factory_description(tmp_path: Path
     final = ExtConfigStore(tmp_path).get("ext_gn_ths")
     assert final is not None
     assert final.description == "我自己的概念表, 别动"
+
+
+def test_ensure_builtin_presets_migrates_factory_interval_to_daily(tmp_path: Path) -> None:
+    """出厂配方 + 旧间隔制 → 补固定时刻, 且保留 last_run / fanout。
+
+    last_run 是当天去重依据, 迁移丢了会导致重启又被重拉全量成分股。
+    """
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    store = ExtConfigStore(tmp_path)
+    for cid in _PRESET_IDS:
+        config = store.get(cid)
+        assert config is not None and config.pull is not None
+        # 还原升级前形态: 出厂 URL + fanout + 1440 间隔 + 无固定时刻
+        config.pull.schedule_time = None
+        config.pull.schedule_minutes = 1440
+        config.pull.schedule_seconds = None
+        config.pull.last_run = "2026-03-02T01:31:00+00:00"
+        store.upsert(config)
+
+    asyncio.run(ensure_builtin_presets(tmp_path))
+
+    for cid in _PRESET_IDS:
+        refreshed = ExtConfigStore(tmp_path).get(cid)
+        assert refreshed is not None and refreshed.pull is not None
+        assert refreshed.pull.schedule_time == _FACTORY_SCHEDULE_TIME
+        assert refreshed.pull.last_run == "2026-03-02T01:31:00+00:00", "迁移丢失 last_run"
+        assert refreshed.pull.fanout, "迁移丢失 fanout"
+
+
+def test_ensure_builtin_presets_keeps_custom_schedule(tmp_path: Path) -> None:
+    """出厂 URL 但用户改过调度 (已设时刻 / 非出厂间隔) → 不迁移。"""
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    store = ExtConfigStore(tmp_path)
+
+    # 已设自定义固定时刻 → 保持
+    config = store.get("ext_gn_ths")
+    assert config is not None and config.pull is not None
+    config.pull.schedule_time = "10:30"
+    store.upsert(config)
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    assert ExtConfigStore(tmp_path).get("ext_gn_ths").pull.schedule_time == "10:30"
+
+    # 改过间隔 (非出厂 1440) → 不强行切成固定时刻
+    config = ExtConfigStore(tmp_path).get("ext_gn_ths")
+    assert config is not None and config.pull is not None
+    config.pull.schedule_time = None
+    config.pull.schedule_minutes = 60
+    store.upsert(config)
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    final = ExtConfigStore(tmp_path).get("ext_gn_ths")
+    assert final is not None and final.pull is not None
+    assert final.pull.schedule_time is None, "用户自定义间隔被迁移成固定时刻"
+    assert final.pull.schedule_minutes == 60

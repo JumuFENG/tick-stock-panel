@@ -53,6 +53,15 @@ _FUYAO_KEY_REF = "fuyao_api_key"
 
 _PRESET_IDS = ("ext_gn_ths", "ext_hy_ths")
 
+# 成分股/板块映射每天最多拉一次: 用固定时刻模式 (schedule_time) 而非间隔制。
+# 间隔制「启用即拉取」会每次重启重拉全量 (~710 次成分股调用); 固定时刻靠
+# last_run 在当日去重 (见 ext_pull._ran_at_or_after)。
+_FACTORY_SCHEDULE_TIME = "09:00"
+_CURRENT_FACTORY_PULL_URLS = {
+    "ext_gn_ths": f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=cn_concept",
+    "ext_hy_ths": f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=industry",
+}
+
 # 播种标记: 出厂预设只在标记缺失 (首次安装/老库首次升级到播种机制) 时创建。
 _SEED_MARKER = ".builtin_presets_seeded"
 
@@ -94,6 +103,7 @@ def _concept_preset() -> ExtConfig:
             auth=_fuyao_auth(),
             timeout_seconds=int(_FUYAO_TIMEOUT_S),
             schedule_minutes=1440,
+            schedule_time=_FACTORY_SCHEDULE_TIME,
             enabled=True,
             fanout={
                 "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
@@ -141,6 +151,7 @@ def _industry_preset() -> ExtConfig:
             auth=_fuyao_auth(),
             timeout_seconds=int(_FUYAO_TIMEOUT_S),
             schedule_minutes=1440,
+            schedule_time=_FACTORY_SCHEDULE_TIME,
             enabled=True,
             fanout={
                 "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
@@ -212,6 +223,19 @@ def _is_retired_factory_pull(config_id: str, pull: PullConfig | None) -> bool:
     return any(url == retired["url"] for retired in _RETIRED_FACTORY_PULLS.get(config_id, ()))
 
 
+def _is_current_factory_interval_pull(config_id: str, pull: PullConfig | None) -> bool:
+    """当前出厂配方但仍是旧间隔制 (未设固定时刻) → 需迁移为每天一次。
+
+    命中条件: 出厂 URL + 带 fanout + 无 schedule_time + 出厂间隔 (1440min, 无
+    秒级覆盖)。只迁移「出厂原样」配置; 用户改过 URL / 间隔 / 已设时刻的一律不碰。
+    """
+    if not pull or not pull.fanout or pull.schedule_time:
+        return False
+    if (pull.url or "").strip() != _CURRENT_FACTORY_PULL_URLS.get(config_id):
+        return False
+    return pull.schedule_minutes == 1440 and not pull.schedule_seconds
+
+
 async def ensure_builtin_presets(data_dir: Path) -> None:
     """启动时: 首次安装创建预设配置, 并把历代出厂空壳/旧配方补齐为当前配方。
 
@@ -225,7 +249,7 @@ async def ensure_builtin_presets(data_dir: Path) -> None:
       - description 仅当命中出厂前缀时同步, 用户自定义描述不动
       - 只写 config.json (不拉数据), 失败只记 warning 不阻断启动
 
-    数据获取: 由拉取调度器按 schedule_minutes 执行, 或用户在数据页点「拉取 → 执行」。
+    数据获取: 由拉取调度器按 schedule_time 每天执行一次 (当天去重), 或用户在数据页点「拉取 → 执行」。
     """
     store = ExtConfigStore(data_dir)
     marker = data_dir / "ext_data" / _SEED_MARKER
@@ -248,6 +272,11 @@ async def ensure_builtin_presets(data_dir: Path) -> None:
                 if existing.description != config.description:
                     existing.description = config.description
                     changed = True
+            if _is_current_factory_interval_pull(config.id, existing.pull):
+                # 只加固定时刻, 保留 last_run / fanout / 用户其它字段:
+                # last_run 是当天去重依据, 丢了会导致重启又被重拉一次。
+                existing.pull.schedule_time = _FACTORY_SCHEDULE_TIME
+                changed = True
 
             if changed:
                 store.upsert(existing)
