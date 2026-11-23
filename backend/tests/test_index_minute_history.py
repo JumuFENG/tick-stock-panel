@@ -22,7 +22,11 @@ def context(monkeypatch):
     indices._index_minute_cache.clear()
     indices._PREV_CLOSE_CACHE.clear()
     monkeypatch.setattr(indices, "cn_today", lambda: date(2026, 9, 13))
-    monkeypatch.setattr(indices.trading_day, "is_trading_day", lambda: False)
+    # 日期回退现在统一走 timeshare.latest_day, 冻结它依赖的钟点与交易日判定
+    monkeypatch.setattr(indices.timeshare, "cn_today", lambda: indices.cn_today())
+    monkeypatch.setattr(indices.timeshare, "cn_now",
+                        lambda: datetime(2026, 9, 13, 10, 0, tzinfo=CN_TZ))
+    monkeypatch.setattr(indices.timeshare.trading_day, "is_trading_day", lambda: False)
     monkeypatch.setattr(indices.preferences, "get_minute_data_provider", lambda: "custom_a")
     # 本夹具锁定「无分时源」路径: 这些用例验证的是分钟K路由与缓存契约,
     # 分时优先/回落由 tests/test_timeshare_api.py 覆盖。
@@ -75,7 +79,7 @@ def test_default_on_holiday_uses_latest_index_daily(context, monkeypatch, today)
 def test_default_trading_or_unknown_day_keeps_today(context, monkeypatch, trading):
     request, fetch = context
     monkeypatch.setattr(indices, "cn_today", lambda: date(2026, 9, 14))
-    monkeypatch.setattr(indices.trading_day, "is_trading_day", lambda: trading)
+    monkeypatch.setattr(indices.timeshare.trading_day, "is_trading_day", lambda: trading)
     indices.get_index_minute(request, symbol="000001.SH", trade_date=None)
     assert fetch.call_args.args[1] == date(2026, 9, 14)
     # 不指定日期且今天就是交易日 → 无回退查询, 只有一次昨收查询
@@ -89,6 +93,23 @@ def test_default_without_daily_history_keeps_today(context):
     result = indices.get_index_minute(request, symbol="000001.SH", trade_date=None)
     assert result["date"] == "2026-09-13"
     assert fetch.call_args.args[1] == date(2026, 9, 13)
+
+
+def test_default_minute_registers_index_timeshare_task(context):
+    """后端模块直接调用东财服务: 当前看的指数成为唯一的分时轮询任务。"""
+    request, _fetch = context
+    svc = MagicMock()
+    request.app.state.eastmoney = svc
+    indices.get_index_minute(request, symbol="399001.SZ", trade_date=None)
+    svc.set_index_timeshare.assert_called_once_with("399001.SZ")
+
+
+def test_historical_date_does_not_register_index_timeshare_task(context):
+    request, _fetch = context
+    svc = MagicMock()
+    request.app.state.eastmoney = svc
+    indices.get_index_minute(request, symbol="000001.SH", trade_date=date(2026, 9, 11))
+    svc.set_index_timeshare.assert_not_called()
 
 
 def test_explicit_empty_date_is_not_replaced(context):

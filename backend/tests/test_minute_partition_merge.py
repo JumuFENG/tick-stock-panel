@@ -73,31 +73,6 @@ def test_merge_preserves_untouched_symbols_and_keeps_last_for_touched(tmp_path):
     assert stored.equals(stored.sort("symbol", "datetime"))
 
 
-def test_replace_symbols_drops_stale_rows_for_touched_symbol(tmp_path):
-    """分时覆盖: 触及 symbol 当日旧行全删, 未触及 symbol 原样保留。"""
-    minute_dir = tmp_path / "kline_timeshare"
-    first = _bars({
-        "000001.SH": [("2026-01-05 09:31:00", 10.0), ("2026-01-05 09:32:00", 10.1),
-                      ("2026-01-05 09:33:00", 10.2)],
-        "399001.SZ": [("2026-01-05 09:31:00", 8.0)],
-    })
-    _write_minute_partition(first, minute_dir)
-
-    # 上游修正: 09:32 那根消失, 09:33 价格改写
-    second = _bars({
-        "000001.SH": [("2026-01-05 09:31:00", 10.0), ("2026-01-05 09:33:00", 10.9)],
-    })
-    written = _write_minute_partition(second, minute_dir, replace_symbols=True)
-
-    stored = _read(minute_dir / "date=2026-01-05" / "part.parquet")
-    a = stored.filter(pl.col("symbol") == "000001.SH")
-    assert a["close"].to_list() == [10.0, 10.9]  # 旧 09:32 不再残留
-    assert stored.filter(pl.col("symbol") == "399001.SZ")["close"].to_list() == [8.0]
-    assert stored.height == 3
-    assert written == 3
-    assert stored.select(["symbol", "datetime"]).unique().height == stored.height
-
-
 def test_multi_date_input_writes_one_partition_per_day(tmp_path):
     minute_dir = tmp_path / "kline_minute"
     df = _bars({

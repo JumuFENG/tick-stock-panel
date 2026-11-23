@@ -799,11 +799,8 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
 
 # ===== 分钟 K 同步 =====
 
-def _write_minute_partition(df: pl.DataFrame, minute_dir: Path, *, missing_only: bool = False, replace_symbols: bool = False) -> int:
-    """按日期原子合并。普通同步返回写入分区行数，定日修补与旧分区迁移只统计新增。
-
-    replace_symbols: 分时全天快照覆盖 —— 触及 symbol 当日旧行全部丢弃, 只留本次拉取。
-    """
+def _write_minute_partition(df: pl.DataFrame, minute_dir: Path, *, missing_only: bool = False) -> int:
+    """按日期原子合并。普通同步返回写入分区行数，定日修补与旧分区迁移只统计新增。"""
     if df.is_empty():
         return 0
     keys = ["symbol", "datetime"]
@@ -827,14 +824,6 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir: Path, *, missing_only:
                 if incoming.is_empty():
                     continue
                 merged = pl.concat([existing, incoming], how="diagonal_relaxed")
-            elif replace_symbols:
-                # 分时是全天快照: 触及 symbol 的旧行全部作废, 避免上游删点后残留。
-                touched_syms = incoming["symbol"].unique().to_list()
-                incoming = incoming.unique(subset=keys, keep="last")
-                merged = pl.concat(
-                    [existing.filter(~pl.col("symbol").is_in(touched_syms)), incoming],
-                    how="diagonal_relaxed",
-                )
             else:
                 # 普通同步允许更新已存在的分钟，只对触及的标的去重。
                 touched = pl.col("symbol").is_in(incoming["symbol"].unique().to_list())

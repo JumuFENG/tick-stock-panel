@@ -9,10 +9,11 @@ from typing import Optional
 import polars as pl
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from app.api.kline import _get_previous_closes, _maybe_inject_live_candle
 from app.data_providers.capability_set import Cap
 from app.indicators.pipeline import compute_enriched
 from app.market_time import cn_today
-from app.services import index_sync, kline_sync, preferences, timeshare, trading_day  # noqa: F401
+from app.services import index_sync, kline_sync, preferences, timeshare  # noqa: F401
 from app.services.timeshare import add_ohlc_from_close
 
 router = APIRouter(prefix="/api/index", tags=["index"])
@@ -50,8 +51,6 @@ def _prev_close(repo, symbol: str, day: date) -> float | None:
     cached = _PREV_CLOSE_CACHE.get(key)
     if cached is not None:
         return cached
-    from app.api.kline import _get_previous_closes
-
     value = _get_previous_closes(repo, symbol, [day], "index").get(day)
     if value is None:
         return None  # 不缓存失败: 日K补齐后下一次轮询就能画上参考线
@@ -79,7 +78,6 @@ def get_index_daily(
 
     df = repo.get_index_daily(symbol, start, end)
     if not df.is_empty():
-        from app.api.kline import _maybe_inject_live_candle
         rows = _maybe_inject_live_candle(request, symbol, df.to_dicts(), "index")
         return {"symbol": symbol, "name": info.get("name"), "index_info": info, "rows": rows, "source": "index_enriched"}
 
@@ -115,11 +113,11 @@ def get_index_minute(
     capset = request.app.state.capabilities
     info = _index_info(repo, symbol)
     today = cn_today()
-    day = trade_date or today
-    if trade_date is None and trading_day.is_trading_day() is False:
-        daily = repo.get_index_daily(symbol, today - timedelta(days=366), today, columns=["date"])
-        if not daily.is_empty():
-            day = daily["date"].max() or today
+    day = trade_date or timeshare.latest_day(repo)
+    # 页面按 symbol 轮询分时: 后端直接登记当前指数, 显式历史日期不刷新。
+    em = getattr(request.app.state, "eastmoney", None)
+    if em is not None and trade_date is None:
+        em.set_index_timeshare(symbol)
     if day > today:
         return {
             "symbol": symbol,

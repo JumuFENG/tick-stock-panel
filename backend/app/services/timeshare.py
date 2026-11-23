@@ -8,7 +8,7 @@
 生命周期 (与产品约定一致):
   - 只在需要画分时图时按需拉取, 且只拉最近交易日 (上游无历史分时);
   - 历史日期只读本地已落盘分区, 缺失就返回空 (上层回落分钟K合成);
-  - 盘中每轮拉到的是当日全天快照, 整体替换该 symbol 当日的旧行; 收盘后由盘后管道 `complete_day` 补完。
+  - 盘中拉到的部分分时逐日累积, 收盘后由盘后管道 `complete_day` 补完当日。
 
 失败语义: provider 不可用/请求失败只告警并返回已有本地数据, 不抛错 ——
 分时是图表的增强, 缺它时上层回落分钟K, 不能因此让请求 500。
@@ -20,11 +20,14 @@ import logging
 import threading
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
+from pathlib import Path
 
 import polars as pl
 
+from app.data_providers import custom as custom_sources
 from app.market_time import CN_TZ, cn_now, cn_today, in_continuous_session
-from app.services import trading_day
+from app.services import eastmoney, preferences, trading_day
+from app.services.index_const import CORE_INDEX_SYMBOLS
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +51,6 @@ def resolve_provider() -> tuple[object | None, str | None]:
     返回 (None, None) = 用户没有配置分时源 (TickFlow), 分时缺省不可用;
     返回 (None, reason) = 配置了但源不可用/未声明 timeshare 数据集。
     """
-    from app.data_providers import custom as custom_sources
-    from app.services import preferences
-
     name = preferences.get_timeshare_data_provider()
     if name == "tickflow":  # TickFlow 无分时端点
         return None, None
@@ -65,13 +65,13 @@ def resolve_provider() -> tuple[object | None, str | None]:
 
 
 def latest_day(repo) -> date:
-    """最近有数据的交易日: 交易日看今天, 休市看本地指数日K的最近一天。
+    """最近有数据的交易日: 开盘后今天, 盘前/休市回退到本地最近交易日。
 
-    与 api/indices 的休市回退同口径 (同一只基准指数)。探测失败按今天处理 ——
-    上游只看最近交易日, 拿错一天也只会拿到同一份数据 (或空), 不致命。
+    探测失败按今天处理 —— 上游只看最近交易日, 拿错一天也只会拿到同一份数据
+    (或空), 不致命。盘前 pylone 仍返回上一交易日, 按今天写会覆盖昨日已修正行。
     """
     today = cn_today()
-    if trading_day.is_trading_day() is not False:
+    if trading_day.is_trading_day() is not False and cn_now().time() >= dt_time(9, 30):
         return today
     try:
         df = repo.get_index_daily(
@@ -142,67 +142,71 @@ def _fetch(symbols: list[str], asset_type: str) -> pl.DataFrame:
         return pl.DataFrame()
 
 
-def correct_with_eastmoney(
-    df: pl.DataFrame,
-    points_by_symbol: dict[str, dict[str, tuple[float, float]]],
+def is_core_index(symbol: str) -> bool:
+    """是否东财分时可覆盖的核心指数 (只读本地映射, 不打接口)。"""
+    return eastmoney.core_index_secid(symbol) is not None
+
+
+def eastmoney_rows(
+    symbol: str, day: date,
+    points: dict[str, tuple[float, float, float | None, float | None]],
 ) -> pl.DataFrame:
-    """按 (symbol, HH:MM) 用东财点位/均价覆盖 close/avg_price, 其余列与时间轴原样保留。
+    """东财分时点 → 分时分区行; 量额缺列的分钟跳过, 不写半截数据。"""
+    rows = []
+    for hhmm, (point, avg, volume, amount) in sorted(points.items()):
+        if volume is None or amount is None:
+            continue
+        hour, minute = (int(part) for part in hhmm.split(":"))
+        rows.append({
+            "symbol": symbol,
+            "datetime": datetime.combine(day, dt_time(hour, minute)),
+            "close": point,
+            "volume": volume,
+            "amount": amount,
+            "avg_price": avg,
+        })
+    if not rows:
+        return pl.DataFrame()
+    return pl.DataFrame(rows, schema={
+        "symbol": pl.String, "datetime": pl.Datetime("us"), "close": pl.Float64,
+        "volume": pl.Float64, "amount": pl.Float64, "avg_price": pl.Float64,
+    })
 
-    points_by_symbol 只含成功取数的核心指数; 未覆盖的标的或分钟沿用原分时值,
-    东财失败(空字典)时原样返回。
+
+def refresh_core_indices(data_dir: Path, day: date, symbols: list[str] | None = None) -> int:
+    """从东财 trends2 取核心指数分时并落盘, 返回写入行数。
+
+    只在东财轮询任务与盘后单次任务调用; 失败标的整只跳过, 不写 pylone 原始值。
     """
-    if df.is_empty() or not points_by_symbol:
-        return df
-    symbols = df["symbol"].to_list()
-    hhmm = df["datetime"].dt.strftime("%H:%M").to_list()
-    close = df["close"].to_list()
-    avg = df["avg_price"].to_list() if "avg_price" in df.columns else close
-    new_close: list[float] = []
-    new_avg: list[float] = []
-    for sym, stamp, c, a in zip(symbols, hhmm, close, avg, strict=True):
-        pair = points_by_symbol.get(sym, {}).get(stamp)
-        new_close.append(pair[0] if pair is not None else c)
-        new_avg.append(pair[1] if pair is not None else a)
-    return df.with_columns(
-        pl.Series("close", new_close),
-        pl.Series("avg_price", new_avg),
-    )
-
-
-def _fetch_core_index_points(
-    fetched: pl.DataFrame, day: date,
-) -> dict[str, dict[str, tuple[float, float]]]:
-    """仅对本轮实际取到分时的核心指数按需拉东财 trends2; 非核心/失败不入图。"""
-    from app.services import eastmoney
-
-    out: dict[str, dict[str, tuple[float, float]]] = {}
-    if fetched.is_empty() or "symbol" not in fetched.columns:
-        return out
-    for symbol in fetched["symbol"].unique().to_list():
+    total = 0
+    for symbol in symbols if symbols is not None else CORE_INDEX_SYMBOLS:
         secid = eastmoney.core_index_secid(symbol)
         if not secid:
             continue
         points = eastmoney.fetch_index_trends(secid, day)
         if points:
-            out[symbol] = points
-    return out
+            total += persist_to_dir(data_dir, eastmoney_rows(symbol, day, points))
+    return total
+
+
+def persist_to_dir(data_dir: Path, df: pl.DataFrame) -> int:
+    """分时落盘 (按 symbol+datetime 原子合并, 复用分钟K的写入实现)。
+
+    分区写入是「读→合并→原子写」: 该端点跑在请求热路径 (表格批量/个股详情/指数
+    三处并发), 两个请求同时读写同一天分区会互相覆盖, 后写者用旧快照抹掉先写者的
+    symbol。串行化 (数据量小, 写一次克制) 比给整个分钟写入路径加锁影响面小。
+    """
+    if df.is_empty():
+        return 0
+    # kline_sync 反向导入 TIMESHARE_DIR, 这里只能延迟导入
+    from app.services.kline_sync import _write_minute_partition
+
+    with _PERSIST_LOCK:
+        return _write_minute_partition(df, Path(data_dir) / TIMESHARE_DIR)
 
 
 def persist(repo, df: pl.DataFrame) -> int:
-    """分时落盘 (触及 symbol 当日旧行整体替换为本次全天快照, 复用分钟K的写入实现)。
-
-    上游 `get_timeshare` 无日期参数、恒返回最近交易日全天序列; 盘中逐轮重拉时按
-    (symbol, datetime) upsert 会让上游已删的点残留, 因此改为先删该 symbol 当日旧行
-    再写入。分区写入是「读→合并→原子写」: 该端点跑在请求热路径 (表格批量/个股详情/
-    指数三处并发), 两个请求同时读写同一天分区会互相覆盖, 后写者用旧快照抹掉先写者的
-    symbol。串行化 (数据量小, 写一次克制) 比给整个分钟写入路径加锁影响面小。
-    """
-    from app.services.kline_sync import _write_minute_partition
-
-    if df.is_empty():
-        return 0
-    with _PERSIST_LOCK:
-        return _write_minute_partition(df, repo.store.data_dir / TIMESHARE_DIR, replace_symbols=True)
+    return persist_to_dir(repo.store.data_dir, df)
 
 
 def _mark_empty(day: date, symbols: list[str]) -> None:
@@ -241,10 +245,14 @@ def ensure_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock"
     # 每轮重写分区是纯浪费且放大并发写风险。逐标的判定: 同一次请求里可能既有
     # 走完 15:00 的, 也有盘中看过但缺尾的 (后者才需要补)。
     done = _complete_symbols(local, day)
-    pending = [s for s in symbols if s not in done and not _recently_empty(day, s)]
+    # 核心指数由 eastmoney-poll 刷新: 页面轮询不拉 pylone, 避免原始行覆盖东财值。
+    pending = [
+        s for s in symbols if s not in done and not _recently_empty(day, s)
+        and not is_core_index(s)
+    ]
     if not pending:
         return local
-    # 当日已有本地数据且未到收盘时, 逐轮覆盖式重拉(分时是全天快照, 拉全天后原子替换);
+    # 当日已有本地数据且未到收盘时, 逐轮覆盖式重拉(分时是累计序列, 拉全天后原子合并);
     # 盘中任意轮次都不跳过, 保证「正在看的分时图」始终贴近最新。
     fetched = _fetch(pending, asset_type)
     if fetched.is_empty():
@@ -252,7 +260,6 @@ def ensure_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock"
             _mark_empty(day, pending)
         return local
     _clear_empty(day, pending)
-    fetched = correct_with_eastmoney(fetched, _fetch_core_index_points(fetched, day))
     persist(repo, fetched)
     return read_day(repo, day, symbols)
 
@@ -266,15 +273,19 @@ def complete_day(repo, day: date, symbols: list[str], *, asset_type: str = "stoc
     symbols = [s for s in dict.fromkeys(symbols) if s]
     if not symbols:
         return 0
-    fetched = _fetch(symbols, asset_type)
+    # 盘后核心指数直接走东财; 失败整只跳过, 不回写 pylone 原始值。
+    core = [s for s in symbols if is_core_index(s)]
+    others = [s for s in symbols if s not in core]
+    written = refresh_core_indices(repo.store.data_dir, day, core) if core else 0
+    if not others:
+        return written
+    fetched = _fetch(others, asset_type)
     if fetched.is_empty():
-        return 0
+        return written
     # 负缓存按数据实际日期清: 调用方的 day 可能是周末/非交易日, 与盘中标记的键不同
     stamp = fetched["datetime"].dt.date().max() if "datetime" in fetched.columns else None
-    settled_day = stamp or day
-    _clear_empty(settled_day, symbols)
-    fetched = correct_with_eastmoney(fetched, _fetch_core_index_points(fetched, settled_day))
-    return persist(repo, fetched)
+    _clear_empty(stamp or day, others)
+    return written + persist(repo, fetched)
 
 
 def pending_symbols(repo, day: date) -> list[str]:

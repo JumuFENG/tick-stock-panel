@@ -1,4 +1,4 @@
-"""东财资金流统一轮询入口 — 成交额修正 + 主力净流入 + 收盘分时落盘。
+"""东财资金流统一轮询入口 — 成交额修正 + 主力净流入 + 分时任务队列。
 
 单一后台线程按偏好间隔拉取东财公开接口 (无鉴权、限流严格, 全局只此一处请求):
 - 成交额分时: push2his trends2 上证(1.000001)+深证(0.399001), ndays=2 同取当日与上一交易日逐分钟额;
@@ -16,6 +16,7 @@ import logging
 import socket
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from datetime import time as dt_time
@@ -27,7 +28,7 @@ import httpx
 import polars as pl
 
 from app.market_time import cn_now, cn_today
-from app.services import trading_day
+from app.services import preferences, timeshare, trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,8 @@ _PREDICTION_HEADERS = {
 _POLL_OPEN = dt_time(9, 25)
 _POLL_CLOSE = dt_time(15, 35)
 _LOOP_STEP_S = 5.0
+_MAX_REQUESTS_PER_ROUND = 100
+_INDEX_TIMESHARE_PREFIX = "index_timeshare:"
 
 # 进程内最新快照 (单一轮询线程写, FastAPI 线程池读) — 整个 dict 一次性替换, 读侧无撕裂。
 _snapshot: dict[str, Any] | None = None
@@ -163,12 +166,13 @@ def core_index_secid(symbol: str) -> str | None:
     return _CORE_INDEX_SECIDS.get(symbol)
 
 
-def fetch_index_trends(secid: str, day: date) -> dict[str, tuple[float, float]] | None:
-    """单个核心指数 trends2 当日分时点: {HH:MM: (点位 f53, 均价 f58)}; 失败 None。
+def fetch_index_trends(secid: str, day: date) -> dict[str, tuple[float, float, float | None, float | None]] | None:
+    """单个核心指数 trends2 当日分时点: {HH:MM: (点位 f53, 均价 f58, 量 f56, 额 f57)}; 失败 None。
 
     trends2 八列顺序 = 时间 f51 / 开盘 f52 / 现价 f53 / 高 f54 / 低 f55 / 量 f56 /
-    额 f57 / 均价 f58。点位取现价 f53 (与实时行情 f43 同口径), 不是开盘 f52。
-    只在分时图需要该核心指数时按需拉, 不随成交额轮询批量取。只保留 day 当日行,
+    额 f57 / 均价 f58。点位取现价 f53 (与实时行情 f43 同口径), 不是开盘 f52;
+    量 f56 是手、额 f57 是元, 与分时落盘契约同口径, 直接覆盖。
+    只在东财轮询任务与盘后单次任务里调用; 只保留 day 当日行,
     避免 ndays=2 把上一交易日的均价带进来。
     """
     data = fetch_json(_TRENDS_URL, {
@@ -179,7 +183,7 @@ def fetch_index_trends(secid: str, day: date) -> dict[str, tuple[float, float]] 
         return None
     rows = ((data.get("data") or {}).get("trends")) or []
     target = day.isoformat()
-    out: dict[str, tuple[float, float]] = {}
+    out: dict[str, tuple[float, float, float | None, float | None]] = {}
     for row in rows:
         try:
             parts = row.split(",")
@@ -188,8 +192,13 @@ def fetch_index_trends(secid: str, day: date) -> dict[str, tuple[float, float]] 
             avg = float(parts[7])    # f58: 均价线
         except (ValueError, AttributeError, IndexError):
             continue
+        try:
+            volume = float(parts[5])  # f56: 成交量(手)
+            amount = float(parts[6])  # f57: 成交额(元)
+        except (ValueError, IndexError):
+            volume = amount = None   # 量额缺列/脏值不影响点位与均价修正
         if stamp_day == target:
-            out[hhmm] = (point, avg)
+            out[hhmm] = (point, avg, volume, amount)
     return out or None
 
 
@@ -362,6 +371,14 @@ def load_day(data_dir: Path, day: date) -> dict[str, Any] | None:
 
 
 @dataclass
+class _Task:
+    id: str
+    requests: int
+    run: Callable[[], Any]
+    once: bool = False
+
+
+@dataclass
 class _State:
     rounds: int = 0
     last_round_at: float | None = None
@@ -379,6 +396,54 @@ class EastMoneyService:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._state = _State()
+        self._tasks: list[_Task] = []
+        # requests 是单轮请求预算: 成交额取沪深京三次
+        self.add_task("amount", lambda: fetch_amount_curve(), requests=3)
+        self.add_task("flow", lambda: fetch_net_inflow_curve())
+        self.add_task("prediction", lambda: fetch_prediction())
+
+    def add_task(
+        self,
+        task_id: str,
+        run: Callable[[], Any],
+        *,
+        requests: int = 1,
+        once: bool = False,
+    ) -> None:
+        """添加或替换任务; requests 是本任务每轮消耗的东财请求数。"""
+        with self._lock:
+            self._tasks = [t for t in self._tasks if t.id != task_id]
+            self._tasks.append(_Task(task_id, max(1, requests), run, once))
+
+    def remove_task(self, task_id: str) -> bool:
+        """移出任务; 返回是否真的移除了一个。"""
+        with self._lock:
+            before = len(self._tasks)
+            self._tasks = [t for t in self._tasks if t.id != task_id]
+            return len(self._tasks) != before
+
+    def set_index_timeshare(self, symbol: str) -> bool:
+        """看板切换到该指数: 先移走其它指数的分时任务, 再添加当前这一只。"""
+        if not timeshare.is_core_index(symbol):
+            return False
+        task_id = f"{_INDEX_TIMESHARE_PREFIX}{symbol}"
+        with self._lock:
+            current = [t.id for t in self._tasks if t.id.startswith(_INDEX_TIMESHARE_PREFIX)]
+            if current == [task_id]:
+                return True  # 同一只重复轮询: 不重建任务, 避免丢掉顺延对象
+            self._tasks = [t for t in self._tasks if not t.id.startswith(_INDEX_TIMESHARE_PREFIX)]
+            self._tasks.append(_Task(
+                task_id, 1,
+                lambda: timeshare.refresh_core_indices(self._data_dir, cn_today(), [symbol]),
+            ))
+        return True
+
+    def task_list(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {"id": t.id, "requests": t.requests, "once": t.once}
+                for t in self._tasks
+            ]
 
     def start(self) -> bool:
         if self._thread is not None and self._thread.is_alive():
@@ -398,8 +463,6 @@ class EastMoneyService:
         self._stop.set()
 
     def status(self) -> dict[str, Any]:
-        from app.services import preferences
-
         return {
             "running": self._thread is not None and self._thread.is_alive(),
             "interval_seconds": preferences.get_eastmoney_poll_interval(),
@@ -409,6 +472,7 @@ class EastMoneyService:
             "last_error": self._state.last_error,
             "persisted_day": self._state.persisted_day,
             "has_snapshot": get_snapshot() is not None,
+            "tasks": self.task_list(),
             **self._state.detail,
         }
 
@@ -420,8 +484,6 @@ class EastMoneyService:
         return _POLL_OPEN <= now.time() <= _POLL_CLOSE
 
     def _loop(self) -> None:
-        from app.services import preferences
-
         while not self._stop.is_set():
             if self._in_window():
                 try:
@@ -437,29 +499,56 @@ class EastMoneyService:
 
     def _run_round(self) -> None:
         with self._lock:
-            amount = fetch_amount_curve()
-            flow = fetch_net_inflow_curve()
-            prediction = fetch_prediction()
-            if amount is None and flow is None and prediction is None:
-                self._state.last_error = "eastmoney fetch unavailable"
-                return
-            # 各接口可各自成功/失败: 以成功的字段更新快照, 失败字段沿用当日旧值
-            old = get_snapshot() or {}
-            day = (amount or old).get("date", cn_today().isoformat())
-            snap: dict[str, Any] = {
-                "date": day,
-                "last_hhmm": (amount or flow or old).get("last_hhmm"),
-                "total": amount["total"] if amount else old.get("total"),
-                "prev_same_time": amount["prev_same_time"] if amount else old.get("prev_same_time"),
-                "today_curve": amount["today_curve"] if amount else old.get("today_curve", []),
-                "flow": flow or old.get("flow", {}),
-                # 预测值不落盘; 本轮拿不到就沿用当日旧值, 跨日则清空
-                "amount_prediction": (
-                    prediction if prediction is not None
-                    else old.get("amount_prediction") if old.get("date") == day else None
-                ),
-            }
-            set_snapshot(snap)
+            tasks = list(self._tasks)
+        results: dict[str, Any] = {}
+        used = 0
+        deferred: list[_Task] = []
+        executed: list[_Task] = []
+        for task in tasks:
+            if used + task.requests > _MAX_REQUESTS_PER_ROUND:
+                deferred.append(task)
+                continue
+            used += task.requests
+            executed.append(task)
+            try:
+                out = task.run()
+            except Exception as e:  # noqa: BLE001 — 单个任务失败不影响其余任务
+                logger.warning("东财任务 %s 执行失败: %s", task.id, e)
+                out = None
+            if out is not None:
+                results[task.id] = out
+        # 按对象身份收尾: 执行期间任务可能已被替换; 顺延任务插队首
+        with self._lock:
+            current = list(self._tasks)
+            deferred_ids = {id(t) for t in deferred if any(t is c for c in current)}
+            done_ids = {id(t) for t in executed if t.once}
+            kept = [t for t in current if id(t) not in deferred_ids and id(t) not in done_ids]
+            self._tasks = [t for t in deferred if id(t) in deferred_ids] + kept
+
+        amount = results.get("amount")
+        flow = results.get("flow")
+        prediction = results.get("prediction")
+        if amount is None and flow is None and prediction is None:
+            self._state.last_error = "eastmoney fetch unavailable"
+            return
+        # 各接口可各自成功/失败: 以成功的字段更新快照, 失败字段沿用当日旧值
+        old = get_snapshot() or {}
+        day = (amount or old).get("date", cn_today().isoformat())
+        snap: dict[str, Any] = {
+            "date": day,
+            "last_hhmm": (amount or flow or old).get("last_hhmm"),
+            "total": amount["total"] if amount else old.get("total"),
+            "prev_same_time": amount["prev_same_time"] if amount else old.get("prev_same_time"),
+            "today_curve": amount["today_curve"] if amount else old.get("today_curve", []),
+            "flow": flow or old.get("flow", {}),
+            # 预测值不落盘; 本轮拿不到就沿用当日旧值, 跨日则清空
+            "amount_prediction": (
+                prediction if prediction is not None
+                else old.get("amount_prediction") if old.get("date") == day else None
+            ),
+        }
+        set_snapshot(snap)
+        with self._lock:
             self._state.rounds += 1
             self._state.last_round_at = time.time()
             self._state.last_error = None if (amount and flow and prediction is not None) else "partial data"

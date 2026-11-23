@@ -1,7 +1,7 @@
 """分时服务 (services/timeshare) 契约测试。
 
-分时的三条硬约束: 只拉最近交易日 (历史日期不打上游)、触及 symbol 当日全天快照
-覆盖 (不残留上游已删的点)、上游失败降级为「已有本地数据/空」而不是抛错。
+分时的三条硬约束: 只拉最近交易日 (历史日期不打上游)、按 (symbol, datetime)
+幂等合并、上游失败降级为「已有本地数据/空」而不是抛错。
 """
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ from unittest.mock import patch
 import polars as pl
 import pytest
 
-from app.services import timeshare
+from app.data_providers import custom as custom_sources
+from app.services import preferences, timeshare
+from app.tickflow.repository import DataStore, KlineRepository
 
 
 class _FakeRepo:
@@ -49,45 +51,35 @@ def _df(symbol: str, closes: list[tuple[str, float]]) -> pl.DataFrame:
     )
 
 
-def test_correct_with_eastmoney_overrides_close_and_avg_by_hhmm():
-    """东财点位/均价按 HH:MM 覆盖 close/avg_price, 其余列与时间轴保留。"""
-    df = _df("000001.SH", [
-        ("2026-11-13 09:31", 10.0), ("2026-11-13 09:32", 10.5),
-        ("2026-11-13 09:33", 11.0),
-    ])
-    points = {"000001.SH": {"09:31": (30.0, 29.0), "09:33": (33.0, 32.0)}}
-    out = timeshare.correct_with_eastmoney(df, points)
-    assert out["close"].to_list() == [30.0, 10.5, 33.0]   # 09:32 无东财点, 沿用原值
-    assert out["avg_price"].to_list() == [29.0, 10.5, 32.0]
-    assert out["volume"].to_list() == [100.0, 100.0, 100.0]
-    assert out["datetime"].to_list() == df["datetime"].to_list()
+def test_eastmoney_rows_builds_timeshare_rows_and_skips_missing_volume_amount():
+    """东财点位/均价/量/额直接构成分时行; 量额缺失的分钟整根跳过。"""
+    day = date(2026, 11, 13)
+    points = {
+        "09:31": (30.0, 29.0, 700.0, 8.0e6),
+        "09:32": (31.0, 30.0, None, None),
+    }
+    out = timeshare.eastmoney_rows("000001.SH", day, points)
+    assert out.height == 1
+    assert out.to_dicts()[0] == {
+        "symbol": "000001.SH", "datetime": datetime(2026, 11, 13, 9, 31),
+        "close": 30.0, "volume": 700.0, "amount": 8.0e6, "avg_price": 29.0,
+    }
+    assert timeshare.eastmoney_rows("000001.SH", day, {}).is_empty()
 
 
-def test_correct_with_eastmoney_ignores_other_symbols_and_empty():
-    df = pl.concat([
-        _df("000001.SH", [("2026-11-13 09:31", 10.0)]),
-        _df("600519.SH", [("2026-11-13 09:31", 20.0)]),
-    ])
-    points = {"000001.SH": {"09:31": (30.0, 29.0)}}
-    out = timeshare.correct_with_eastmoney(df, points)
-    assert out.filter(pl.col("symbol") == "000001.SH")["close"].to_list() == [30.0]
-    assert out.filter(pl.col("symbol") == "600519.SH")["close"].to_list() == [20.0]
-    assert timeshare.correct_with_eastmoney(df, {}).equals(df)  # 失败: 原样返回
-
-
-def test_ensure_day_corrects_core_index_and_saves(repo):
+def test_ensure_day_core_index_never_fetches_pylone_or_eastmoney(repo):
+    """核心指数只由 eastmoney-poll 线程刷新: 页面轮询不拉 pylone、不打东财。"""
     today = date(2026, 11, 13)
-    fetched = _df("000001.SH", [("2026-11-13 09:31", 10.0)])
+    timeshare.persist(repo, _df("000001.SH", [("2026-11-13 09:31", 10.0)]))
     with patch.object(timeshare, "latest_day", return_value=today), \
-         patch.object(timeshare, "_fetch", return_value=fetched), \
-         patch("app.services.eastmoney.fetch_index_trends",
-               return_value={"09:31": (30.0, 29.0)}) as em:
+         patch.object(timeshare, "_fetch") as fetch, \
+         patch.object(timeshare, "refresh_core_indices") as refresh, \
+         patch("app.services.eastmoney.fetch_index_trends") as em:
         out = timeshare.ensure_day(repo, today, ["000001.SH"], asset_type="index")
-    assert out["close"].to_list() == [30.0]
-    assert out["avg_price"].to_list() == [29.0]
-    # 修正后落盘, 其它读取方也拿到修正值
-    assert timeshare.read_day(repo, today, ["000001.SH"])["close"].to_list() == [30.0]
-    em.assert_called_once_with("1.000001", today)
+    assert out["close"].to_list() == [10.0]
+    fetch.assert_not_called()
+    refresh.assert_not_called()
+    em.assert_not_called()
 
 
 def test_ensure_day_non_core_does_not_hit_eastmoney(repo):
@@ -95,44 +87,40 @@ def test_ensure_day_non_core_does_not_hit_eastmoney(repo):
     fetched = _df("600519.SH", [("2026-11-13 09:31", 10.0)])
     with patch.object(timeshare, "latest_day", return_value=today), \
          patch.object(timeshare, "_fetch", return_value=fetched), \
+         patch.object(timeshare, "refresh_core_indices") as refresh, \
          patch("app.services.eastmoney.fetch_index_trends") as em:
         timeshare.ensure_day(repo, today, ["600519.SH"])
+    refresh.assert_not_called()
     em.assert_not_called()
 
 
-def test_complete_day_skips_core_index_without_timeshare_rows(repo):
-    """请求里带了核心指数但上游没返回它的分时: 不为空拉东财 (不需要就不取)。"""
+def test_complete_day_core_index_uses_eastmoney_once(repo):
+    """盘后单次任务: 核心指数只走东财, 不再拉 pylone 原始值。"""
+    today = date(2026, 11, 13)
+    with patch.object(timeshare, "refresh_core_indices", return_value=1) as refresh, \
+         patch.object(timeshare, "_fetch") as fetch:
+        assert timeshare.complete_day(repo, today, ["000001.SH"]) == 1
+    refresh.assert_called_once_with(repo.store.data_dir, today, ["000001.SH"])
+    fetch.assert_not_called()
+
+
+def test_complete_day_eastmoney_failure_writes_no_raw_core_rows(repo):
+    today = date(2026, 11, 13)
+    with patch("app.services.eastmoney.fetch_index_trends", return_value=None), \
+         patch.object(timeshare, "_fetch") as fetch:
+        assert timeshare.complete_day(repo, today, ["000001.SH"]) == 0
+    assert timeshare.read_day(repo, today, ["000001.SH"]).is_empty()
+    fetch.assert_not_called()
+
+
+def test_complete_day_non_core_still_uses_pylone(repo):
     today = date(2026, 11, 13)
     fetched = _df("600519.SH", [("2026-11-13 09:31", 10.0)])
     with patch.object(timeshare, "_fetch", return_value=fetched), \
-         patch("app.services.eastmoney.fetch_index_trends") as em:
-        timeshare.complete_day(repo, today, ["600519.SH", "000001.SH"])
-    em.assert_not_called()
-
-
-def test_ensure_day_eastmoney_failure_keeps_original(repo):
-    today = date(2026, 11, 13)
-    fetched = _df("000001.SH", [("2026-11-13 09:31", 10.0)])
-    with patch.object(timeshare, "latest_day", return_value=today), \
-         patch.object(timeshare, "_fetch", return_value=fetched), \
-         patch("app.services.eastmoney.fetch_index_trends", return_value=None):
-        out = timeshare.ensure_day(repo, today, ["000001.SH"], asset_type="index")
-    assert out["close"].to_list() == [10.0]  # 东财失败: 保留原分时
-
-
-def test_complete_day_corrects_core_indices_once_and_saves(repo):
-    """收盘后核心指数拉一次东财并落盘修正后的分时。"""
-    today = date(2026, 11, 13)
-    fetched = _df("000001.SH", [
-        ("2026-11-13 09:31", 10.0), ("2026-11-13 15:00", 11.0),
-    ])
-    with patch.object(timeshare, "_fetch", return_value=fetched), \
-         patch("app.services.eastmoney.fetch_index_trends",
-               return_value={"09:31": (30.0, 29.0)}) as em:
-        assert timeshare.complete_day(repo, today, ["000001.SH"]) == 2
-    assert em.call_count == 1
-    out = timeshare.read_day(repo, today, ["000001.SH"])
-    assert out.filter(pl.col("datetime").dt.strftime("%H:%M") == "09:31")["close"].to_list() == [30.0]
+         patch.object(timeshare, "refresh_core_indices") as refresh:
+        assert timeshare.complete_day(repo, today, ["600519.SH"]) == 1
+    refresh.assert_not_called()
+    assert timeshare.read_day(repo, today, ["600519.SH"])["close"].to_list() == [10.0]
 
 
 def test_persist_and_read_roundtrip(repo):
@@ -147,30 +135,13 @@ def test_persist_and_read_roundtrip(repo):
     assert timeshare.add_ohlc_from_close(out).row(0, named=True)["high"] == 10.0
 
 
-def test_persist_is_idempotent_and_replaces_day(repo):
+def test_persist_is_idempotent_and_upserts(repo):
     day = date(2026, 11, 13)
     timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0)]))
     timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 11.0), ("2026-11-13 09:32", 12.0)]))
     out = timeshare.read_day(repo, day, ["600519.SH"])
     assert out.height == 2  # 同键覆盖, 不重复追加
     assert out["close"].to_list() == [11.0, 12.0]
-    # 上游改小后的全天快照: 旧点被整体替换掉, 不再累加残留
-    timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 13.0)]))
-    out = timeshare.read_day(repo, day, ["600519.SH"])
-    assert out["close"].to_list() == [13.0]
-
-
-def test_ensure_day_reflects_shrunk_fetch(repo):
-    """盘中重拉若上游删点, 分时图读到的是替换后的快照, 不是旧的累加结果。"""
-    today = date(2026, 11, 13)
-    first = _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 09:32", 10.5)])
-    shrunk = _df("600519.SH", [("2026-11-13 09:31", 10.0)])
-    with patch.object(timeshare, "latest_day", return_value=today), \
-         patch.object(timeshare, "_fetch", side_effect=[first, shrunk]):
-        timeshare.ensure_day(repo, today, ["600519.SH"])
-        out = timeshare.ensure_day(repo, today, ["600519.SH"])
-    assert out["close"].to_list() == [10.0]
-    assert timeshare.read_day(repo, today, ["600519.SH"])["close"].to_list() == [10.0]
 
 
 def test_history_day_never_hits_provider(repo):
@@ -288,15 +259,11 @@ def test_pending_symbols_lists_unfinished_only(repo):
 
 
 def test_resolve_provider_requires_timeshare_dataset(monkeypatch):
-    from app.services import preferences
-
     monkeypatch.setattr(preferences, "get_timeshare_data_provider", lambda: "tickflow")
     assert timeshare.resolve_provider() == (None, None)
 
     class _Provider:
         config = type("_C", (), {"datasets": {"daily"}})()
-
-    from app.data_providers import custom as custom_sources
 
     monkeypatch.setattr(preferences, "get_timeshare_data_provider", lambda: "demo")
     monkeypatch.setattr(custom_sources, "get_provider", lambda name: _Provider())
@@ -317,13 +284,25 @@ def test_latest_day_falls_back_to_local_index_daily(monkeypatch):
     assert timeshare.latest_day(_Repo()) == date(2026, 11, 13)
 
 
+def test_latest_day_preopen_uses_previous_trading_day(monkeypatch):
+    """盘前 pylone 仍返回上一交易日分时, 必须回退到上一交易日避免串日覆盖。"""
+    class _Repo:
+        def get_index_daily(self, symbol, start, end, columns=None):
+            return pl.DataFrame({"date": [date(2026, 11, 21)]})
+
+    monkeypatch.setattr(timeshare, "cn_today", lambda: date(2026, 11, 24))
+    monkeypatch.setattr(timeshare.trading_day, "is_trading_day", lambda now=None: True)
+    monkeypatch.setattr(timeshare, "cn_now", lambda: datetime(2026, 11, 24, 9, 29))
+    assert timeshare.latest_day(_Repo()) == date(2026, 11, 21)
+    monkeypatch.setattr(timeshare, "cn_now", lambda: datetime(2026, 11, 24, 9, 30))
+    assert timeshare.latest_day(_Repo()) == date(2026, 11, 24)
+
+
 def test_partition_with_stale_schema_is_still_readable(tmp_path):
     """多版本先后写过的分区: schema 不一致时读取仍要成功, 不能静默返回空。
 
     用真实 KlineRepository 而非假实现 —— 回归的正是它的多版本容错读取路径。
     """
-    from app.tickflow.repository import DataStore, KlineRepository
-
     repo = KlineRepository(DataStore(tmp_path))
     part = tmp_path / timeshare.TIMESHARE_DIR / "date=2026-11-13" / "part.parquet"
     part.parent.mkdir(parents=True, exist_ok=True)
