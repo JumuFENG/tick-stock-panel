@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from unittest.mock import patch
 
 from app.market_time import CN_TZ
 from app.plugins.pylone import provider as pp
@@ -24,9 +25,11 @@ class _FakeClient:
         quit_codes: set[str] | None = None,
         error: Exception | None = None,
         timeshare: dict[str, list[list]] | None = None,
+        trading_days: list[str] | None = None,
     ):
         self.bars = bars or {}
         self.timeshare = timeshare or {}
+        self.trading_days = trading_days or ["2026-11-25"]
         self.kinds = kinds or {}
         self.quote_rows = quotes or {}
         self.quit_codes = quit_codes or set()
@@ -67,6 +70,9 @@ class _FakeClient:
         if self.error:
             raise self.error
         return {c: self.timeshare[c] for c in codes if c in self.timeshare}
+
+    def trading_dates(self, length: int = 1) -> list[str]:
+        return self.trading_days[-length:]
 
 
 def _provider(client: _FakeClient) -> PyloneProvider:
@@ -357,6 +363,60 @@ def test_timeshare_batch_failure_returns_empty():
     df = _provider(client).get_timeshare(["600519.SH"])
     assert df.is_empty()
     assert df.columns == ["symbol", "datetime", "close", "volume", "amount", "avg_price"]
+
+
+def test_timeshare_new_interface_hhmm_3_and_5_columns():
+    """新 tlines: 3 列第三位是涨跌幅, 不是成交量; 时间只有 HH:MM。"""
+    ts = {
+        "sh600519": [["09:31", 1397.51, -0.0012], ["15:00", 1400.0, 0.0]],
+        "sh000985": [["09:31", 4762.28, 0, 0, 4762.28], ["15:00", 4676.89, 0, 0, 4676.89]],
+    }
+    client = _FakeClient(timeshare=ts, trading_days=["2026-11-24", "2026-11-25"])
+    with patch.object(pp, "cn_now", return_value=datetime(2026, 11, 25, 14, 0)):
+        df = _provider(client).get_timeshare(["600519.SH", "000985.SH"])
+
+    stock = df.filter(df["symbol"] == "600519.SH").row(0, named=True)
+    assert stock["datetime"] == datetime(2026, 11, 25, 9, 31)
+    assert stock["volume"] is None and stock["amount"] is None and stock["avg_price"] is None
+    base = df.filter(df["symbol"] == "000985.SH").row(0, named=True)
+    assert base["close"] == 4762.28
+    assert base["volume"] == 0 and base["amount"] == 0
+    assert base["avg_price"] == 4762.28
+
+
+def test_timeshare_premarket_uses_previous_trading_day():
+    client = _FakeClient(
+        timeshare={"sh600519": [["09:31", 10.0, 0.0]]},
+        trading_days=["2026-11-24", "2026-11-25"],
+    )
+    with patch.object(pp, "cn_now", return_value=datetime(2026, 11, 25, 9, 0)):
+        df = _provider(client).get_timeshare(["600519.SH"])
+    assert df["datetime"].to_list() == [datetime(2026, 11, 24, 9, 31)]
+
+
+def test_timeshare_core_index_avg_scaled_from_csi985():
+    client = _FakeClient(
+        timeshare={"sh000001": [["09:31", 3500.0, 0.0], ["15:00", 3476.47, 0.0]]},
+        quotes={
+            "sh000985": {"avg_price": 4746.0, "lclose": 4812.85},
+            "sh000001": {"lclose": 3548.37},
+        },
+    )
+    with patch.object(pp, "cn_now", return_value=datetime(2026, 11, 25, 14, 0)):
+        df = _provider(client).get_timeshare(["000001.SH"])
+
+    expected = 4746.0 * 3548.37 / 4812.85
+    assert df["avg_price"].to_list() == [expected, expected]
+
+
+def test_timeshare_core_index_avg_stays_null_without_csi985():
+    client = _FakeClient(
+        timeshare={"sh000001": [["09:31", 3500.0, 0.0]]},
+        quotes={"sh000001": {"lclose": 3548.37}},
+    )
+    with patch.object(pp, "cn_now", return_value=datetime(2026, 11, 25, 14, 0)):
+        df = _provider(client).get_timeshare(["000001.SH"])
+    assert df["avg_price"].to_list() == [None]
 
 
 def test_timeshare_declares_dataset_and_previews():

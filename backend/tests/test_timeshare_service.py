@@ -67,19 +67,40 @@ def test_eastmoney_rows_builds_timeshare_rows_and_skips_missing_volume_amount():
     assert timeshare.eastmoney_rows("000001.SH", day, {}).is_empty()
 
 
-def test_ensure_day_core_index_never_fetches_pylone_or_eastmoney(repo):
-    """核心指数只由 eastmoney-poll 线程刷新: 页面轮询不拉 pylone、不打东财。"""
+def test_ensure_day_core_index_uses_only_pylone_last_minute(repo):
+    """盘中核心指数: 分时源只更新最后一根, 历史分钟不回写, 不打东财。"""
     today = date(2026, 11, 13)
     timeshare.persist(repo, _df("000001.SH", [("2026-11-13 09:31", 10.0)]))
+    fetched = _df("000001.SH", [
+        ("2026-11-13 09:30", 9.0), ("2026-11-13 09:31", 99.0),
+    ])
     with patch.object(timeshare, "latest_day", return_value=today), \
-         patch.object(timeshare, "_fetch") as fetch, \
+         patch.object(timeshare, "cn_now", return_value=datetime(2026, 11, 13, 10, 0)), \
+         patch.object(timeshare, "_fetch", return_value=fetched) as fetch, \
          patch.object(timeshare, "refresh_core_indices") as refresh, \
          patch("app.services.eastmoney.fetch_index_trends") as em:
         out = timeshare.ensure_day(repo, today, ["000001.SH"], asset_type="index")
-    assert out["close"].to_list() == [10.0]
-    fetch.assert_not_called()
+    fetch.assert_called_once_with(["000001.SH"], "index")
     refresh.assert_not_called()
     em.assert_not_called()
+    assert out["datetime"].to_list() == [datetime(2026, 11, 13, 9, 31)]
+    assert out["close"].to_list() == [99.0]
+
+
+def test_ensure_day_core_index_after_close_only_appends(repo):
+    """盘后: 分时源不能覆盖已落的分钟, 缺失键才追加。"""
+    today = date(2026, 11, 13)
+    timeshare.persist(repo, _df("000001.SH", [("2026-11-13 09:31", 10.0)]))
+    fetched = _df("000001.SH", [
+        ("2026-11-13 09:30", 9.0), ("2026-11-13 09:31", 99.0),
+    ])
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "cn_today", return_value=today), \
+         patch.object(timeshare, "cn_now", return_value=datetime(2026, 11, 13, 15, 10)), \
+         patch.object(timeshare, "_fetch", return_value=fetched):
+        out = timeshare.ensure_day(repo, today, ["000001.SH"], asset_type="index")
+    assert out["datetime"].to_list() == [datetime(2026, 11, 13, 9, 31)]
+    assert out["close"].to_list() == [10.0]
 
 
 def test_ensure_day_non_core_does_not_hit_eastmoney(repo):
@@ -92,6 +113,19 @@ def test_ensure_day_non_core_does_not_hit_eastmoney(repo):
         timeshare.ensure_day(repo, today, ["600519.SH"])
     refresh.assert_not_called()
     em.assert_not_called()
+
+
+def test_ensure_day_core_index_ignores_stale_day_rows(repo):
+    """分时源回上一交易日时, 不能覆盖昨日东财已定版的行。"""
+    today, prev = date(2026, 11, 13), date(2026, 11, 12)
+    timeshare.persist(repo, _df("000001.SH", [("2026-11-12 15:00", 10.0)]))
+    fetched = _df("000001.SH", [("2026-11-12 15:00", 99.0)])
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "cn_now", return_value=datetime(2026, 11, 13, 10, 0)), \
+         patch.object(timeshare, "_fetch", return_value=fetched):
+        out = timeshare.ensure_day(repo, today, ["000001.SH"], asset_type="index")
+    assert out.is_empty()
+    assert timeshare.read_day(repo, prev, ["000001.SH"])["close"].to_list() == [10.0]
 
 
 def test_complete_day_core_index_uses_eastmoney_once(repo):

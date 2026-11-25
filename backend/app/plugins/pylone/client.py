@@ -76,10 +76,11 @@ class PyloneClient:
         }
 
     def tlines(self, codes: list[str]) -> dict[str, list[list]]:
-        """批量当日分时(最近交易日全天, 无日期参数)。
+        """批量最近交易日分时(无日期参数)。
 
-        行是位置数组 [时间, 价格, 成交量(股), 成交额(元), 均价]; 无数据的 code
-        服务端直接省略, 不报错。
+        行是位置数组, 时间只有 HH:MM(无日期), 列数随上游源而变:
+        3 列 [时间, 点位, 涨跌幅]、4 列 [时间, 点位, 成交量(股), 成交额(元)]、
+        5 列 [时间, 点位, 成交量(股), 成交额(元), 均价]。无数据的 code 省略。
         """
         data = self._get("/stock/tlines", {"code": ",".join(codes)})
         if not isinstance(data, dict):

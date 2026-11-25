@@ -115,9 +115,9 @@ def get_index_minute(
     today = cn_today()
     day = trade_date or timeshare.latest_day(repo)
     # 页面按 symbol 轮询分时: 后端直接登记当前指数, 显式历史日期不刷新。
-    em = getattr(request.app.state, "eastmoney", None)
-    if em is not None and trade_date is None:
-        em.set_index_timeshare(symbol)
+    # em = getattr(request.app.state, "eastmoney", None)
+    # if em is not None and trade_date is None:
+    #     em.set_index_timeshare(symbol)
     if day > today:
         return {
             "symbol": symbol,

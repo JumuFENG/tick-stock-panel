@@ -189,7 +189,14 @@ def refresh_core_indices(data_dir: Path, day: date, symbols: list[str] | None = 
     return total
 
 
-def persist_to_dir(data_dir: Path, df: pl.DataFrame) -> int:
+def _last_minute(df: pl.DataFrame) -> pl.DataFrame:
+    """分时源返回的是全天累计序列: 只取每只最后一根, 历史分钟不回写。"""
+    if df.is_empty() or "datetime" not in df.columns or "symbol" not in df.columns:
+        return df
+    return df.sort("datetime").group_by("symbol", maintain_order=True).agg(pl.exclude("symbol").last())
+
+
+def persist_to_dir(data_dir: Path, df: pl.DataFrame, *, missing_only: bool = False) -> int:
     """分时落盘 (按 symbol+datetime 原子合并, 复用分钟K的写入实现)。
 
     分区写入是「读→合并→原子写」: 该端点跑在请求热路径 (表格批量/个股详情/指数
@@ -202,7 +209,7 @@ def persist_to_dir(data_dir: Path, df: pl.DataFrame) -> int:
     from app.services.kline_sync import _write_minute_partition
 
     with _PERSIST_LOCK:
-        return _write_minute_partition(df, Path(data_dir) / TIMESHARE_DIR)
+        return _write_minute_partition(df, Path(data_dir) / TIMESHARE_DIR, missing_only=missing_only)
 
 
 def persist(repo, df: pl.DataFrame) -> int:
@@ -245,11 +252,7 @@ def ensure_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock"
     # 每轮重写分区是纯浪费且放大并发写风险。逐标的判定: 同一次请求里可能既有
     # 走完 15:00 的, 也有盘中看过但缺尾的 (后者才需要补)。
     done = _complete_symbols(local, day)
-    # 核心指数由 eastmoney-poll 刷新: 页面轮询不拉 pylone, 避免原始行覆盖东财值。
-    pending = [
-        s for s in symbols if s not in done and not _recently_empty(day, s)
-        and not is_core_index(s)
-    ]
+    pending = [s for s in symbols if s not in done and not _recently_empty(day, s)]
     if not pending:
         return local
     # 当日已有本地数据且未到收盘时, 逐轮覆盖式重拉(分时是累计序列, 拉全天后原子合并);
@@ -260,7 +263,19 @@ def ensure_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock"
             _mark_empty(day, pending)
         return local
     _clear_empty(day, pending)
-    persist(repo, fetched)
+    core = [s for s in pending if is_core_index(s)]
+    if core:
+        # 核心指数历史分钟由东财负责: 分时源只补最新一根, 盘中可覆盖, 盘后只追加。
+        tail = _last_minute(fetched.filter(
+            pl.col("symbol").is_in(core) & (pl.col("datetime").dt.date() == day),
+        ))
+        persist_to_dir(
+            repo.store.data_dir, tail,
+            missing_only=cn_now().time() >= dt_time(*_CLOSE_MINUTE),
+        )
+        fetched = fetched.filter(~pl.col("symbol").is_in(core))
+    if not fetched.is_empty():
+        persist(repo, fetched)
     return read_day(repo, day, symbols)
 
 

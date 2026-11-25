@@ -9,9 +9,12 @@ quotes 都支持逗号批量 code, 全市场一轮 = 几十个请求(约 10s)。
 minute_refresh 的全市场修复轮; 盘中分时按可见标的走 `/api/kline/minute-batch`
 按需拉取。没有除权因子, `adj_factor` 回退 TickFlow。
 
-`timeshare` = 当日分时(tlines): 每交易日一根/分钟, 列序是
-[时间, 分时价, 成交量(股), 成交额(元), 均价]; 只覆盖最近交易日(无日期参数),
-价格是原始价, 所以只走独立分区 `kline_timeshare`, 不混入分钟K。
+`timeshare` = 最近交易日分时(tlines): 每交易日一根/分钟, 时间只有 HH:MM(无日期,
+交易日由 /api/tradingdates 给出); 列数随上游源而变 —— 3 列 [时间, 点位, 涨跌幅]
+(财联社指数/股票)、5 列 [时间, 点位, 成交量(股), 成交额(元), 均价] (逐笔回退),
+4 列 [时间, 点位, 成交量, 成交额] 也兼容。3 列第三位是涨跌幅, 不是成交量;
+缺量额/均价就留 null, 不合成。只覆盖最近交易日(无日期参数), 价格是原始价,
+所以只走独立分区 `kline_timeshare`, 不混入分钟K。
 
 口径(CONTRIBUTING §3.1, 均按实测 amount÷volume 反算, 不可凭字段名推断):
   - 日K数组列序是 [date, open, close, high, low, volume, amount, ...], 不是 OHLC;
@@ -39,12 +42,14 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from datetime import time as dt_time
 
 import polars as pl
 
 from app.data_providers.normalizer import normalize_daily
-from app.market_time import CN_TZ
+from app.market_time import CN_TZ, cn_now
 from app.plugins.pylone.client import PyloneClient, PyloneError, base_url
+from app.services.index_const import CORE_INDEX_SYMBOLS
 
 logger = logging.getLogger(__name__)
 
@@ -161,26 +166,76 @@ def _minute_row(
     }
 
 
-def _timeshare_row(symbol: str, bar: list) -> dict | None:
-    """分时位置数组 → 内部行。列序见模块 docstring; volume 股 → 手, amount 元。
-
-    分时价即该分钟成交价(无 OHLC), 均价直接用上游值 —— 指数 amount 是
-    「点位×成交量」伪值, 任何 amount/volume 合成都是错的。
-    """
-    if len(bar) < 5:
-        return None
+def _timeshare_day(client: PyloneClient) -> date:
+    """HH:MM 行的归属交易日: pylone 最近交易日; 盘前上游仍回上一交易日。"""
+    now = cn_now()
     try:
-        stamp = datetime.fromisoformat(str(bar[0]))
+        days = client.trading_dates(2)
+    except PyloneError:
+        return now.date()
+    if not days:
+        return now.date()
+    if now.time() < dt_time(9, 30) and len(days) > 1:
+        days = days[:-1]  # 盘前/集合竞价: 今天还没生成分时, 上游回的是上一交易日
+    try:
+        return date.fromisoformat(days[-1])
     except ValueError:
+        return now.date()
+
+
+def _core_avg_prices(client: PyloneClient, symbols: list[str]) -> dict[str, float]:
+    """核心指数均价补正: 中证全指均价 × 本指数昨收 / 中证全指昨收。
+
+    3 列分时没有均价; 中证全指快照带真实均价, 按昨收比缩放对齐东财 f58 口径。
+    快照失败或缺字段时不补, 保留 null 让上层回落分钟K均价。
+    """
+    core = [s for s in symbols if s in CORE_INDEX_SYMBOLS]
+    if not core:
+        return {}
+    base_code = _pylone_code("000985.SH")
+    codes = [*dict.fromkeys(_pylone_code(s) for s in core), base_code]
+    try:
+        quotes = client.quotes(codes)
+    except PyloneError as e:
+        logger.warning("pylone 核心指数均价补正失败: %s", e)
+        return {}
+    base = quotes.get(base_code) or {}
+    base_avg, base_prev = _to_float(base.get("avg_price")), _to_float(base.get("lclose"))
+    if not base_avg or not base_prev:
+        return {}
+    out: dict[str, float] = {}
+    for symbol in core:
+        prev = _to_float((quotes.get(_pylone_code(symbol)) or {}).get("lclose"))
+        if prev:
+            out[symbol] = base_avg * prev / base_prev
+    return out
+
+
+def _timeshare_row(symbol: str, bar: list, day: date) -> dict | None:
+    """分时位置数组 → 内部行。列数见模块 docstring; volume 股 → 手, amount 元。
+
+    分时价即该分钟点位(无 OHLC); 3 列第三位是涨跌幅, 绝不能当成交量入库。
+    指数 amount 是「点位×成交量」伪值, 任何 amount/volume 合成均价都是错的。
+    """
+    if len(bar) < 3:
         return None
-    volume = _to_float(bar[2])
+    text = str(bar[0])
+    try:
+        if len(text) == 5:  # HH:MM → 补上游归属交易日
+            hour, minute = (int(part) for part in text.split(":"))
+            stamp = datetime.combine(day, dt_time(hour, minute))
+        else:  # 兼容旧上游 "YYYY-MM-DD HH:MM"
+            stamp = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    volume = _to_float(bar[2]) if len(bar) > 3 else None
     return {
         "symbol": symbol,
         "datetime": stamp,
         "close": _to_float(bar[1]),
         "volume": math.floor(volume / 100.0) if volume is not None else None,
-        "amount": _to_float(bar[3]),
-        "avg_price": _to_float(bar[4]),
+        "amount": _to_float(bar[3]) if len(bar) > 4 else None,
+        "avg_price": _to_float(bar[4]) if len(bar) > 4 else None,
     }
 
 
@@ -414,13 +469,16 @@ class PyloneProvider:
         symbols: list[str],
         asset_type: str = "stock",  # 上游同一端点覆盖股票/ETF/指数/北证
     ) -> pl.DataFrame:
-        """当日分时 → 内部契约(symbol/datetime 北京墙钟 naive/close/volume 手/amount/avg_price)。
+        """最近交易日分时 → 内部契约(symbol/datetime 北京墙钟 naive/close/volume 手/amount/avg_price)。
 
-        按 100 只批量; 上游无日期参数, 恒为最近交易日。任一批失败跳过该批
-        (不跨源补数据), 全部失败返回空帧。
+        按 100 只批量; 上游时间只有 HH:MM, 交易日由 /api/tradingdates 判定。
+        任一批失败跳过该批(不跨源补数据), 全部失败返回空帧。
         """
         if not symbols:
             return pl.DataFrame(schema=_TIMESHARE_SCHEMA)
+        client = self._get_client()
+        day = _timeshare_day(client)
+        core_avg = _core_avg_prices(client, symbols)
         total = (len(symbols) + _BATCH - 1) // _BATCH
         frames: list[pl.DataFrame] = []
         for index in range(0, len(symbols), _BATCH):
@@ -429,17 +487,21 @@ class PyloneProvider:
             # 靠前缀反推不如直接查本地映射可靠(无数据的 code 会被上游省略)。
             code_map = {_pylone_code(s): s for s in batch}
             try:
-                data = self._get_client().tlines(list(code_map))
+                data = client.tlines(list(code_map))
             except PyloneError as e:
                 logger.warning("pylone 分时批次失败(第 %d 批): %s", index // _BATCH + 1, e)
                 continue
-            rows = [
-                row
-                for code, bars in data.items()
-                for bar in bars
-                if (symbol := code_map.get(code)) is not None
-                if (row := _timeshare_row(symbol, bar)) is not None
-            ]
+            rows = []
+            for code, bars in data.items():
+                symbol = code_map.get(code)
+                if symbol is None:
+                    continue
+                for bar in bars:
+                    row = _timeshare_row(symbol, bar, day)
+                    if row is not None and row["avg_price"] is None:
+                        row["avg_price"] = core_avg.get(symbol)
+                    if row is not None:
+                        rows.append(row)
             if rows:
                 frames.append(pl.DataFrame(rows, schema=_TIMESHARE_SCHEMA))
         if not frames:
