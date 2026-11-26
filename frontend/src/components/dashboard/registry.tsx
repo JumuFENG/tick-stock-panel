@@ -224,8 +224,8 @@ export const WIDGET_DEFS: WidgetDef[] = [
           <BreadthBar data={ctx.data.breadth} />
         </div>
         <div className="mt-2 grid grid-cols-2 gap-1.5">
-          <MiniMetric label="平均涨跌" value={fmtStockPct(ctx.data.breadth.avg_pct)} cls={pctClass(ctx.data.breadth.avg_pct)} />
-          <MiniMetric label="中位涨跌" value={fmtStockPct(ctx.data.breadth.median_pct)} cls={pctClass(ctx.data.breadth.median_pct)} />
+          <MiniMetric label="平均涨跌" value={fmtStockPct(ctx.data.breadth.avg_pct)} cls={`${pctClass(ctx.data.breadth.avg_pct)} !text-lg`} />
+          <MiniMetric label="中位涨跌" value={fmtStockPct(ctx.data.breadth.median_pct)} cls={`${pctClass(ctx.data.breadth.median_pct)} !text-lg`} />
         </div>
       </>,
     ),

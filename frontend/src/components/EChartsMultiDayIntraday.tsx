@@ -419,7 +419,7 @@ export function EChartsMultiDayIntraday({
                 <span style={{ color: infoColor }}>{changePct >= 0 ? '+' : ''}{changePct.toFixed(2)}%</span>
               )}
               {assetType !== 'index' && <><span className="text-muted">均价</span><span style={{ color: COLORS.average }}>{info.average != null ? info.average.toFixed(digits) : '—'}</span></>}
-              <span className="text-muted">量</span><span className="text-secondary">{info.row.volume.toFixed(0)}</span>
+              <span className="text-muted">量</span><span className="text-secondary">{info.row.volume != null ? info.row.volume.toFixed(0) : '—'}</span>
               <span className="text-muted">额</span><span className="text-secondary">{formatAmount(info.row.amount)}</span>
             </>
           ) : <span className="text-muted">—</span>}

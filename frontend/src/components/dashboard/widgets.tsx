@@ -67,9 +67,9 @@ export function BreadthBar({ data }: { data: OverviewMarket['breadth'] }) {
         <div className="bg-bull/85" style={{ width: `${upW}%` }} />
       </div>
       <div className="grid grid-cols-3 gap-1.5 text-[11px]">
-        <div className="rounded bg-bear/8 px-2 py-1 text-bear">跌 <span className="font-mono">{data.down}</span></div>
-        <div className="rounded bg-elevated/70 px-2 py-1 text-muted">平 <span className="font-mono">{data.flat}</span></div>
-        <div className="rounded bg-bull/8 px-2 py-1 text-bull">涨 <span className="font-mono">{data.up}</span></div>
+        <div className="rounded bg-bear/8 px-2 py-1 text-bear">跌 <span className="font-mono text-lg font-semibold">{data.down}</span></div>
+        <div className="rounded bg-elevated/70 px-2 py-1 text-muted">平 <span className="font-mono text-lg font-semibold">{data.flat}</span></div>
+        <div className="rounded bg-bull/8 px-2 py-1 text-bull">涨 <span className="font-mono text-lg font-semibold">{data.up}</span></div>
       </div>
     </div>
   )
