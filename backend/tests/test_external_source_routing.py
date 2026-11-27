@@ -15,6 +15,9 @@ import yaml
 
 NAME = "example_market_routes"
 SYMBOL = "600000.SH"
+# 本地分时能力不在上游这七个路由样本里，断言时忽略本地扩展字段。
+LOCAL_ONLY_CAPABILITIES = {"timeshare"}
+LOCAL_ONLY_FIELDS = {"timeshare_data_provider", "etf_realtime_provider"}
 ENTRY = """from pathlib import Path
 from app.data_providers.custom.config import load_config
 from app.data_providers.custom.provider import GenericHTTPProvider
@@ -102,10 +105,16 @@ def _verify(client, release, day):
     from app.data_providers.custom import loader
 
     samples = _sample(release, day)
-    capabilities = _json(client.get("/api/settings/capability-matrix"))["capabilities"]
+    capabilities = [
+        c for c in _json(client.get("/api/settings/capability-matrix"))["capabilities"]
+        if c["id"] not in LOCAL_ONLY_CAPABILITIES
+    ]
     assert {c["id"] for c in capabilities} == samples.keys()
     assert all(c["usable"] and c["effective"] == NAME for c in capabilities)
-    routes = resolve_capability_sources()
+    routes = [
+        row for row in resolve_capability_sources()
+        if row["id"] not in LOCAL_ONLY_CAPABILITIES
+    ]
     assert {row["id"]: row["source"] for row in routes if row["usable"]} == dict.fromkeys(
         samples, NAME
     )
@@ -154,14 +163,16 @@ def _session(stage, endpoint, day):
         if stage == "install":
             _install(client, _package(1, endpoint, day))
             caps = _json(client.get("/api/settings/capability-matrix"))["capabilities"]
-            choices = {c["field"]: NAME for c in caps}
-            assert _json(client.put(route_url, json=choices)) == choices
+            choices = {
+                c["field"]: NAME for c in caps if c["field"] not in LOCAL_ONLY_FIELDS
+            }
+            returned = _json(client.put(route_url, json=choices))
+            assert {k: returned[k] for k in choices} == choices
             separate = {**choices, "financial_data_provider": "tickflow"}
-            assert (
-                _json(client.put(route_url, json={"financial_data_provider": "tickflow"}))
-                == separate
-            )
-            assert _json(client.put(route_url, json={"financial_data_provider": NAME})) == choices
+            returned = _json(client.put(route_url, json={"financial_data_provider": "tickflow"}))
+            assert {k: returned[k] for k in separate} == separate
+            returned = _json(client.put(route_url, json={"financial_data_provider": NAME}))
+            assert {k: returned[k] for k in choices} == choices
             _verify(client, 1, day)
             _install(client, _package(2, endpoint, day))
             assert packages.read_state(NAME)["pending"] == "2.0.0"
