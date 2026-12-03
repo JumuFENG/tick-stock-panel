@@ -108,24 +108,32 @@ function win(windows: WideBaseWindows | undefined, n: string): WideBaseWindow {
 }
 
 /**
- * 把当日估算作为额外一点追加到历史序列末尾 (单位已换算成亿元)。
- * 仅当估算有金额、且其日期晚于序列最后一日时追加 — 若当日实际值已入库,
- * series 末日就是今天, 此时不追加, 避免重复。
+ * 把当日估算填进序列末位 (单位已换算成亿元)。末日已入库实际值时不覆盖;
+ * 末日只是日历占位 (份额未披露, 实际值为 null) 时替换该占位, 否则追加新点。
  */
-function appendEstimate(
+export function appendEstimate(
   dates: string[],
   values: (number | null)[],
   estimate: WideBaseEstimate | undefined,
   cat?: string,
-): { dates: string[]; values: (number | null)[]; estimatedLast: boolean } {
+): { dates: string[]; values: (number | null)[]; estimatedLast: boolean; addedPoint: boolean } {
   const est = cat ? estimate?.categories?.[cat] : estimate
-  if (est?.value == null || !est.as_of) return { dates, values, estimatedLast: false }
+  if (est?.value == null || !est.as_of) return { dates, values, estimatedLast: false, addedPoint: false }
   const day = est.as_of.slice(0, 10)
-  if (dates.length && dates[dates.length - 1] >= day) return { dates, values, estimatedLast: false }
+  const last = dates.length - 1
+  if (last >= 0 && dates[last] >= day) {
+    if (dates[last] > day || values[last] != null) {
+      return { dates, values, estimatedLast: false, addedPoint: false }
+    }
+    const filled = [...values]
+    filled[last] = est.value / 1e8
+    return { dates, values: filled, estimatedLast: true, addedPoint: false }
+  }
   return {
     dates: [...dates, day],
     values: [...values, est.value / 1e8],
     estimatedLast: true,
+    addedPoint: true,
   }
 }
 
@@ -149,36 +157,33 @@ function markFirstVisitDone(): void {
 
 export function WideBase() {
   const qc = useQueryClient()
-  const [ready, setReady] = useState(readFirstVisitDone)
   const started = useRef(false)
 
   const refresh = useMutation({
     mutationFn: api.wideBaseRefresh,
     onSettled: () => {
-      setReady(true)
       void qc.invalidateQueries({ queryKey: QK.wideBaseOverview })
     },
   })
 
-  // 首进当天只自动采集一次; 之后只读 GET, 手动按钮随时可再跑。
+  // 首进当天只自动采集一次; 采集在后台跑, 页面先读已有快照, 完成后失效重取。
   useEffect(() => {
-    if (ready || started.current) return
+    if (readFirstVisitDone() || started.current) return
     started.current = true
     markFirstVisitDone()
     refresh.mutate()
-  }, [ready, refresh])
+  }, [refresh])
 
   const overview = useQuery({
     queryKey: QK.wideBaseOverview,
     queryFn: api.wideBaseOverview,
-    enabled: ready,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   })
 
   const data = overview.data
   const etfs = data?.etfs ?? []
-  const busy = !ready || overview.isLoading
+  const busy = overview.isLoading
 
   const navList = useMemo(
     () => etfs.filter(e => e.symbol).map(e => ({ symbol: e.symbol, name: e.name })),
@@ -215,7 +220,7 @@ export function WideBase() {
         subtitle={
           data
             ? `数据时刻 ${fmtTime(data.as_of)} · 最近份额日 ${stats.shareLatest ?? '—'} · ${data.etfs.length} 只宽基 ETF`
-            : '34 只宽基 ETF 的份额 / 净值 / 一级净申购'
+            : '35 只宽基 ETF 的份额 / 净值 / 一级净申购'
         }
         titleExtra={
           <span className="rounded bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">国家队ETF</span>
@@ -272,7 +277,7 @@ export function WideBase() {
               hint="先在数据页同步 ETF 日线，宽基动向的窗口与涨跌幅都依赖本地定版日线。"
             />
           ) : etfs.length === 0 ? (
-            <EmptyState title="标的池为空" hint="ETF 维表里没有命中这 34 只宽基 ETF，请先同步 ETF 维表。" />
+            <EmptyState title="标的池为空" hint="ETF 维表里没有命中这 35 只宽基 ETF，请先同步 ETF 维表。" />
           ) : (
             <>
               <KpiRow data={data} />
@@ -504,8 +509,8 @@ function LinkageChart({ series, estimate }: { series: WideBaseFlowSeries; estima
     const withEst = appendEstimate([...shown], [...qs], estimate, choice.category)
     const axis = withEst.dates
     const flow = withEst.values
-    const candle = withEst.estimatedLast ? [...ks, [null, null, null, null]] : ks
-    const hold = withEst.estimatedLast ? [...hs, null] : hs
+    const candle = withEst.addedPoint ? [...ks, [null, null, null, null]] : ks
+    const hold = withEst.addedPoint ? [...hs, null] : hs
     return {
       animation: false,
       axisPointer: { link: [{ xAxisIndex: [0, 1] }], lineStyle: { color: ct.crosshair } },

@@ -272,7 +272,7 @@ def test_fetch_official_shares_szse_strips_padded_code(monkeypatch):
 
 
 def test_nav_depth_is_shallow_once_history_exists(tmp_path, monkeypatch):
-    """历史足够时只拉 20 条, 34 只 × 4 页的日更请求量会被东财限流。"""
+    """历史足够时只拉 20 条, 35 只 × 4 页的日更请求量会被东财限流。"""
     svc = make_service(tmp_path)
     days = [DAY16 - timedelta(days=i) for i in range(50)]
     svc.store.save_nav(
@@ -596,8 +596,8 @@ def test_scheduler_post_close_once_and_pre_open_gap(tmp_path, monkeypatch):
 
 
 def test_universe_codes_match_bootstrap_shape():
-    assert len(ALL_CODES) == 34
-    assert len(set(ALL_CODES)) == 34
+    assert len(ALL_CODES) == 35
+    assert len(set(ALL_CODES)) == 35
 
 
 def test_fetch_nav_paginates_past_20_rows(monkeypatch):

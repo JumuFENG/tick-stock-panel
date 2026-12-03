@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
-import type { WideBaseOverview } from '@/lib/api'
-import { kpiView } from './Page'
+import type { WideBaseEstimate, WideBaseOverview } from '@/lib/api'
+import { appendEstimate, kpiView } from './Page'
 
 function ov(o: {
   today: string
@@ -82,5 +82,32 @@ describe('wide-base KPI 卡片', () => {
     }))
     expect(v.latestValue).toBe(487e8)
     expect(v.latestDate).toBe('2026-11-19')
+  })
+})
+
+describe('wide-base 当日估算入图', () => {
+  const estimate = { status: 'ok', value: 369e8, confidence: 'high', as_of: '2026-11-24T19:09:08+08:00' } as WideBaseEstimate
+
+  it('末日只是日历占位(实际值为 null) → 用估算替换该点', () => {
+    const r = appendEstimate(
+      ['2026-11-21', '2026-11-24'], [487, null], estimate,
+    )
+    expect(r.dates).toEqual(['2026-11-21', '2026-11-24'])
+    expect(r.values).toEqual([487, 369])
+    expect(r.estimatedLast).toBe(true)
+    expect(r.addedPoint).toBe(false)
+  })
+
+  it('末日已有实际值 → 不覆盖', () => {
+    const r = appendEstimate(['2026-11-24'], [677], estimate)
+    expect(r.values).toEqual([677])
+    expect(r.estimatedLast).toBe(false)
+  })
+
+  it('估算日晚于末日 → 追加新点', () => {
+    const r = appendEstimate(['2026-11-23'], [165], estimate)
+    expect(r.dates).toEqual(['2026-11-23', '2026-11-24'])
+    expect(r.values).toEqual([165, 369])
+    expect(r.addedPoint).toBe(true)
   })
 })

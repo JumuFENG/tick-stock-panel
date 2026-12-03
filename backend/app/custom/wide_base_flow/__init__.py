@@ -1,4 +1,4 @@
-"""「宽基动向」扩展: 34 只宽基 ETF 的份额 / 净值 / 一级净申购。"""
+"""「宽基动向」扩展: 35 只宽基 ETF 的份额 / 净值 / 一级净申购。"""
 
 from app.extensions import BACKEND_EXTENSION_API_VERSION, BackendExtensionRegistrar
 
