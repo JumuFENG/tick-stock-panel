@@ -2887,6 +2887,103 @@ export interface LabReport {
   }
 }
 
+// ===== 宽基动向 (扩展页) =====
+// 后端: backend/app/custom/wide_base_flow。金额单位 = 元, 展示时转亿元。
+export interface WideBaseWindow {
+  value: number | null
+  covered: number
+  total: number
+}
+export type WideBaseWindows = Record<'5' | '20' | '60', WideBaseWindow>
+
+export interface WideBaseEtf {
+  code: string
+  symbol: string
+  name: string
+  category: string
+  close: number | null
+  change_pct: number | null
+  amount: number | null
+  shares: number | null
+  share_date: string | null
+  /** 份额日期跨越了不止一个交易日, 由最近收盘日推算 */
+  share_gap: boolean
+  share_change: number | null
+  nav: number | null
+  nav_date: string | null
+  primary_flow: number | null
+  quality: string
+  windows: WideBaseWindows
+}
+
+export interface WideBaseCategory {
+  name: string
+  codes: number
+  primary_flow: number | null
+  valid: number
+  pending: number
+  median_change_pct: number | null
+  windows: WideBaseWindows
+}
+
+export interface WideBaseRefreshResult {
+  ok: boolean
+  status: string
+  trigger?: string
+  started_at?: string
+  finished_at?: string
+  shares_added?: number
+  nav_added?: number
+  daily_rows?: number
+  notes?: string[]
+  errors?: string[]
+  [key: string]: unknown
+}
+
+/** 宽基动向: 逐日序列 (金额单位 = 元, 展示时转亿元)。缺失为 null, 不填 0。 */
+export interface WideBaseFlowSeries {
+  dates: string[]
+  /** 全市场每日一级净申购合计 */
+  total: (number | null)[]
+  /** 全市场每日持仓市值 = Σ 份额 × 最近已知净值 (亿元前为元) */
+  holdings: (number | null)[]
+  /** 按分类的每日一级净申购 */
+  categories: Record<string, (number | null)[]>
+}
+
+export interface WideBaseOverview {
+  as_of: string
+  today: string
+  latest_date: string | null
+  session: { state: 'holiday' | 'open' | 'closed'; is_trading_day: boolean }
+  upstream: { state: 'ready' | 'uninitialized'; bootstrapped_at: string | null }
+  calendar: { state: 'ready' | 'empty'; latest: string | null; days: number }
+  categories: WideBaseCategory[]
+  etfs: WideBaseEtf[]
+  windows: WideBaseWindows
+  /** KPI 行: 当日 / 上一日 (当前日之前最近有数日) / 5·21·120·242 日窗口 */
+  kpi: {
+    current: WideBaseWindow & { date: string | null }
+    previous: WideBaseWindow & { date: string | null }
+    windows: Record<'5' | '21' | '120' | '242', WideBaseWindow>
+  }
+  series: WideBaseFlowSeries
+  quality: { ok: number; pending: number; missing: number; split_merge: number }
+  estimate: { status: string }
+  refresh_state: {
+    last_at: string | null
+    last_result: WideBaseRefreshResult | null
+    running: boolean
+    schedule: {
+      post_close_day?: string
+      pre_open_day?: string
+      last_trigger?: string
+      last_error?: string | null
+      [key: string]: unknown
+    }
+  }
+}
+
 // ===== API surface =====
 function listQuoteParams(extColumns?: string, includeEvents = false, asOf?: string): string {
   const params = new URLSearchParams()
@@ -5502,6 +5599,16 @@ export const api = {
       method: 'POST',
       timeoutMs: null,
       body: JSON.stringify(payload),
+    }),
+
+  // ===== 宽基动向 (扩展页) =====
+  wideBaseOverview: () =>
+    request<WideBaseOverview>('/api/custom/wide-base/overview'),
+  /** 唯一取数入口: 首进 / 手动更新 / 后台定时共用。34 只份额 + 净值限频可能远超默认 30s */
+  wideBaseRefresh: () =>
+    request<WideBaseRefreshResult>('/api/custom/wide-base/refresh', {
+      method: 'POST',
+      timeoutMs: 600_000,
     }),
 }
 

@@ -60,10 +60,12 @@ export function compactCount(v: number | null | undefined) {
   return x.toFixed(0)
 }
 
-export function SectionTitle({ icon: Icon, title, hint, action, onConfig, configTitle }: {
+export function SectionTitle({ icon: Icon, title, hint, hintInline, action, onConfig, configTitle }: {
   icon: typeof Activity
   title: string
   hint?: ReactNode
+  /** hint 紧跟标题而非靠右 */
+  hintInline?: boolean
   action?: { to: string; label: string }
   /** 传入即在标题行右侧加配置齿轮 (如情绪雷达的评分口径编辑) */
   onConfig?: () => void
@@ -75,9 +77,10 @@ export function SectionTitle({ icon: Icon, title, hint, action, onConfig, config
         <span className="h-3 w-0.5 shrink-0 rounded-full bg-gradient-to-b from-accent to-accent/30" />
         <Icon className="h-3.5 w-3.5 shrink-0 text-accent" />
         <h2 className="truncate text-xs font-semibold text-foreground" title={title}>{title}</h2>
+        {hintInline && hint && <span className="font-mono text-[10px] text-muted">{hint}</span>}
       </div>
       <div className="flex min-w-0 items-center gap-1.5">
-        {hint && <span className="min-w-0 truncate font-mono text-[10px] text-muted">{hint}</span>}
+        {!hintInline && hint && <span className="min-w-0 truncate font-mono text-[10px] text-muted">{hint}</span>}
         {action && (
           <Link
             to={action.to}
