@@ -1,12 +1,14 @@
-"""外部数据源: 一次性份额导入 + 东财 f84 份额 + 东财 lsjz 净值。
+"""外部数据源: 一次性份额导入 + 交易所官方份额 + 东财 lsjz 净值。
 
-份额只有当前快照 (f84), 没有日期, 所以这里只负责取数; 日期归属由 service
-按「最近一个已收盘交易日」判定。净值自带 FSRQ 日期, 直接采用。
+份额取沪市 SSE / 深市 SZSE 的官方日频数据, 每行自带交易日; 不用东财 f84
+快照 — 它没有份额日期, 且披露时间不固定 (17 点到 22 点都可能), 按抓取
+时刻猜日期会把 T-1 份额贴到 T。净值自带 FSRQ 日期, 直接采用。
 """
 
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import logging
 import os
@@ -17,17 +19,26 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+import httpx
+import polars as pl
+
 logger = logging.getLogger(__name__)
 
 _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
-_PUSH2 = "https://push2.eastmoney.com/api/qt/stock/get"
 _LSJZ = "https://api.fund.eastmoney.com/f10/lsjz"
 BOOTSTRAP_NAME = "_etf_shares_cache.json"
-_F84_HEADERS = {"User-Agent": _UA, "Referer": "https://quote.eastmoney.com/"}
 _NAV_HEADERS = {"User-Agent": _UA, "Referer": "https://fundf10.eastmoney.com/"}
+
+# 交易所官方份额: 行自带交易日, 不靠抓取时刻猜日期。
+_SSE_QUERY = "https://query.sse.com.cn/commonQuery.do"
+_SZSE_REPORT = "https://www.szse.cn/api/report/ShowReport"
+_WEB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -180,39 +191,82 @@ def load_upstream_history(path: Path) -> dict:
     }
 
 
-def secid(symbol: str) -> str:
-    return f"1.{symbol.split('.')[0]}" if symbol.endswith(".SH") else f"0.{symbol.split('.')[0]}"
+def fetch_official_shares(
+    days: list[date], symbols: dict[str, str]
+) -> dict[date, dict[str, float]]:
+    """带交易日的官方份额: 沪市 SSE / 深市 SZSE。返回 {交易日: {代码: 份额(份)}}。
 
-
-def fetch_f84(
-    symbols: dict[str, str],
-    *,
-    timeout: float = 8.0,
-    interval: float = 0.25,
-) -> tuple[dict[str, float], list[str]]:
-    """取池内代码的当前份额 (份)。返回 (值, 失败代码)。"""
-    values: dict[str, float] = {}
-    failed: list[str] = []
-    for index, (code, symbol) in enumerate(symbols.items()):
-        if index and interval:
-            time.sleep(interval)
-        try:
-            payload = _get_json(
-                _PUSH2,
-                params={"secid": secid(symbol), "fields": "f57,f58,f84"},
-                headers=_F84_HEADERS,
-                timeout=timeout,
-            )
-            data = (payload or {}).get("data") or {}
-            value = data.get("f84")
-            if isinstance(value, (int, float)) and value > 0:
-                values[code] = float(value)
-            else:
-                failed.append(code)
-        except Exception as exc:  # noqa: BLE001 — 单只失败不影响其余
-            logger.warning("wide-base: f84 获取失败 %s: %s", code, exc)
-            failed.append(code)
-    return values, failed
+    官方接口每行自带交易日, 不需要按抓取时刻猜日期 —— 份额/净值披露时间
+    不固定 (17 点到 22 点都可能), 猜日期会把 T-1 份额贴到 T, 导致净买卖错位。
+    单个市场某日失败只影响该市场该日, 缺失留给 _recompute 标 pending。
+    """
+    out: dict[date, dict[str, float]] = {d: {} for d in days}
+    sh = {c for c, s in symbols.items() if s.endswith(".SH")}
+    sz = {c for c, s in symbols.items() if s.endswith(".SZ")}
+    for day in days:
+        dash = day.isoformat()
+        if sh:
+            try:
+                r = httpx.get(
+                    _SSE_QUERY,
+                    params={
+                        "isPagination": "true",
+                        "pageHelp.pageSize": "10000",
+                        "pageHelp.pageNo": "1",
+                        "pageHelp.beginPage": "1",
+                        "pageHelp.cacheSize": "1",
+                        "pageHelp.endPage": "1",
+                        "sqlId": "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L",
+                        "STAT_DATE": dash,
+                    },
+                    headers={"Referer": "https://www.sse.com.cn/", "User-Agent": _WEB_UA},
+                    timeout=12.0,
+                )
+                r.raise_for_status()
+                for item in (r.json().get("result") or []):
+                    code = str(item.get("SEC_CODE") or "").zfill(6)
+                    vol = item.get("TOT_VOL")
+                    # 行内日期必须与请求日一致, 否则可能是接口兜底的上一交易日
+                    if str(item.get("STAT_DATE") or "")[:10] != dash:
+                        continue
+                    if code in sh and vol not in (None, ""):
+                        out[day][code] = float(vol) * 10000  # 万份 → 份
+            except Exception as exc:  # noqa: BLE001 — 单市场失败不影响其余
+                logger.warning("wide-base: SSE 份额 %s 失败: %s", dash, exc)
+        if sz:
+            try:
+                r = httpx.get(
+                    _SZSE_REPORT,
+                    params={
+                        "SHOWTYPE": "xlsx",
+                        "CATALOGID": "scsj_fund_jjgm",
+                        "TABKEY": "tab1",
+                        "txtStart": dash,
+                        "txtEnd": dash,
+                        "jjlb": "ETF",
+                        "random": str(time.time()),
+                    },
+                    headers={
+                        "Host": "www.szse.cn",
+                        "Referer": "https://www.szse.cn/market/fund/volume/etf/index.html",
+                        "User-Agent": _WEB_UA,
+                    },
+                    timeout=12.0,
+                )
+                r.raise_for_status()
+                df = pl.read_excel(io.BytesIO(r.content))
+                for row in df.iter_rows(named=True):
+                    # SZSE xlsx 有时会给基金代码补尾部空格 (实测 2026-11-20),
+                    # 不 strip 会全部匹配不上, 该市场当天份额整批缺失。
+                    code = str(row.get("基金代码") or "").strip().zfill(6)
+                    raw = row.get("基金规模(份)")
+                    if str(row.get("日期") or "")[:10] != dash:
+                        continue
+                    if code in sz and raw not in (None, ""):
+                        out[day][code] = float(str(raw).replace(",", ""))
+            except Exception as exc:  # noqa: BLE001 — 单市场失败不影响其余
+                logger.warning("wide-base: SZSE 份额 %s 失败: %s", dash, exc)
+    return out
 
 
 def parse_nav_payload(payload: dict) -> list[tuple[date, float]]:

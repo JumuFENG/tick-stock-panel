@@ -113,7 +113,7 @@ def test_bootstrap_bad_json_keeps_existing_table(tmp_path, monkeypatch):
                 "code": ["510300"],
                 "trade_date": [DAY17],
                 "shares": [110.0],
-                "source": ["f84"],
+                "source": ["sse"],
                 "observed_at": ["x"],
                 "gap": [False],
             }
@@ -124,14 +124,15 @@ def test_bootstrap_bad_json_keeps_existing_table(tmp_path, monkeypatch):
     assert svc.store.load_shares().height == 1
 
 
-def test_f84_change_writes_last_closed_day_with_gap(tmp_path, monkeypatch):
+def test_official_shares_written_on_their_own_trade_date(tmp_path, monkeypatch):
+    """官方份额按接口返回的交易日落库, 不再按抓取时刻猜日期。"""
     svc = make_service(tmp_path)
     seed_meta(svc)
     svc.store.save_shares(
         pl.DataFrame(
             {
                 "code": ["510300"],
-                "trade_date": [date(2026, 11, 13)],
+                "trade_date": [DAY17],
                 "shares": [100.0],
                 "source": ["bootstrap"],
                 "observed_at": ["x"],
@@ -139,21 +140,53 @@ def test_f84_change_writes_last_closed_day_with_gap(tmp_path, monkeypatch):
             }
         )
     )
-    monkeypatch.setattr(service, "is_trading_day", lambda now: True)
-    monkeypatch.setattr(sources, "fetch_f84", lambda symbols: ({"510300": 110.0}, []))
+    monkeypatch.setattr(
+        sources, "fetch_official_shares", lambda days, symbols: {DAY18: {"510300": 110.0}}
+    )
 
     codes = [{"code": "510300", "symbol": "510300.SH"}]
-    errors: list[str] = []
-    written = svc._update_shares(NOW_CLOSE, [DAY16, DAY17, DAY18], {DAY18}, codes, errors)
+    written = svc._update_shares(NOW_CLOSE, [DAY16, DAY17, DAY18], {DAY18}, codes, [])
 
     assert written == 1
     row = svc.store.load_shares().filter(pl.col("trade_date") == DAY18).to_dicts()[0]
     assert row["shares"] == 110.0
-    assert row["source"] == "f84"
-    assert row["gap"] is True  # 13 → 18 中间缺了 16/17, 标记日期推算
+    assert row["source"] == "sse"
+    assert row["gap"] is False  # 17 → 18 连续交易日
 
 
-def test_f84_unchanged_is_pending_not_zero(tmp_path, monkeypatch):
+def test_official_shares_drops_stale_f84_rows(tmp_path, monkeypatch):
+    """旧 f84 行日期是猜的, 换官方源时清掉重建。"""
+    svc = make_service(tmp_path)
+    seed_meta(svc)
+    svc.store.save_shares(
+        pl.DataFrame(
+            {
+                "code": ["510300", "510300"],
+                "trade_date": [DAY17, DAY18],
+                "shares": [100.0, 110.0],
+                "source": ["bootstrap", "f84"],
+                "observed_at": ["x", "x"],
+                "gap": [False, False],
+            }
+        )
+    )
+    monkeypatch.setattr(
+        sources, "fetch_official_shares", lambda days, symbols: {DAY18: {"510300": 115.0}}
+    )
+
+    written = svc._update_shares(
+        NOW_CLOSE, [DAY16, DAY17, DAY18], {DAY18},
+        [{"code": "510300", "symbol": "510300.SH"}], [],
+    )
+
+    assert written == 1
+    rows = svc.store.load_shares().sort("trade_date")
+    assert rows["source"].to_list() == ["bootstrap", "sse"]
+    assert rows["shares"].to_list() == [100.0, 115.0]
+
+
+def test_official_shares_missing_stays_pending_not_zero(tmp_path, monkeypatch):
+    """官方还没披露 → 不写行, 留给 _recompute 标 pending。"""
     svc = make_service(tmp_path)
     seed_meta(svc)
     svc.store.save_shares(
@@ -161,77 +194,81 @@ def test_f84_unchanged_is_pending_not_zero(tmp_path, monkeypatch):
             {
                 "code": ["510300"],
                 "trade_date": [DAY17],
-                "shares": [110.0],
+                "shares": [100.0],
                 "source": ["bootstrap"],
                 "observed_at": ["x"],
                 "gap": [False],
             }
         )
     )
-    monkeypatch.setattr(service, "is_trading_day", lambda now: True)
-    calls: list[int] = []
-    monkeypatch.setattr(
-        sources, "fetch_f84", lambda symbols: (calls.append(1) or {"510300": 110.0}, [])
-    )
+    monkeypatch.setattr(sources, "fetch_official_shares", lambda days, symbols: {DAY18: {}})
+
     written = svc._update_shares(
-        NOW_CLOSE, [DAY17, DAY18], {DAY18}, [{"code": "510300", "symbol": "510300.SH"}], []
+        NOW_CLOSE, [DAY16, DAY17, DAY18], {DAY18},
+        [{"code": "510300", "symbol": "510300.SH"}], [],
     )
 
     assert written == 0
-    assert calls  # 请求发出, 但没有写值
     assert svc.store.load_shares().height == 1
 
 
-def test_f84_not_fetched_in_auction_window(tmp_path, monkeypatch):
-    svc = make_service(tmp_path)
-    seed_meta(svc)
-    monkeypatch.setattr(
-        sources, "fetch_f84", lambda symbols: pytest.fail("集合竞价窗口不应请求 f84")
-    )
-    now = datetime(2026, 11, 18, 9, 20, tzinfo=CN_TZ)
-    written = svc._update_shares(
-        now, [DAY17, DAY18], {DAY18}, [{"code": "510300", "symbol": "510300.SH"}], []
-    )
-    assert written == 0
+def test_fetch_official_shares_parses_sse_yi_wan_and_checks_date(monkeypatch):
+    """SSE: TOT_VOL 万份→份; 行内日期不符请求日的值跳过 (接口兜底风险)。"""
+    class Resp:
+        def __init__(self, payload):
+            self._payload = payload
+            self.content = b""
 
+        def raise_for_status(self):
+            pass
 
-def test_f84_skipped_when_local_daily_is_stale(tmp_path, monkeypatch):
-    svc = make_service(tmp_path)
-    seed_meta(svc)
-    monkeypatch.setattr(service, "is_trading_day", lambda now: True)
-    monkeypatch.setattr(sources, "fetch_f84", lambda symbols: ({"510300": 110.0}, []))
-    errors: list[str] = []
-    written = svc._update_shares(
-        NOW_CLOSE, [DAY17, DAY18], {DAY17}, [{"code": "510300", "symbol": "510300.SH"}], errors
-    )
-    assert written == 0
-    assert any("calendar_stale" in item for item in errors)
+        def json(self):
+            return self._payload
 
-
-def test_f84_float_noise_is_not_a_change(tmp_path, monkeypatch):
-    """f84 同值会读回几十份噪声 (float32), 不能当当日已更新写盘。"""
-    svc = make_service(tmp_path)
-    seed_meta(svc)
-    svc.store.save_shares(
-        pl.DataFrame(
+    def fake_get(url, *, params, headers, timeout):
+        assert url == sources._SSE_QUERY
+        assert params["STAT_DATE"] == "2026-11-19"
+        return Resp(
             {
-                "code": ["510300"],
-                "trade_date": [DAY17],
-                "shares": [48343087699.99999],
-                "source": ["bootstrap"],
-                "observed_at": ["x"],
-                "gap": [False],
+                "result": [
+                    {"SEC_CODE": "510300", "TOT_VOL": "5154078.77", "STAT_DATE": "2026-11-19"},
+                    {"SEC_CODE": "510310", "TOT_VOL": "999", "STAT_DATE": "2026-11-18"},
+                ]
             }
         )
-    )
-    monkeypatch.setattr(service, "is_trading_day", lambda now: True)
-    monkeypatch.setattr(sources, "fetch_f84", lambda symbols: ({"510300": 48343087616.0}, []))
 
-    written = svc._update_shares(
-        NOW_CLOSE, [DAY17, DAY18], {DAY18}, [{"code": "510300", "symbol": "510300.SH"}], []
+    monkeypatch.setattr(sources.httpx, "get", fake_get)
+    out = sources.fetch_official_shares(
+        [date(2026, 11, 19)], {"510300": "510300.SH", "510310": "510310.SH"}
     )
+    assert list(out[date(2026, 11, 19)]) == ["510300"]
+    assert out[date(2026, 11, 19)]["510300"] == pytest.approx(51_540_787_700.0)
 
-    assert written == 0
+
+def test_fetch_official_shares_szse_strips_padded_code(monkeypatch):
+    """SZSE xlsx 的基金代码可能带尾部空格 — 不 strip 会让整个市场当天份额缺失。"""
+    class Resp:
+        content = b"x"
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(sources.httpx, "get", lambda *a, **k: Resp())
+    fake = pl.DataFrame(
+        {
+            "日期": ["2026-11-20", "2026-11-20"],
+            "基金代码": ["159338  ", "159351  "],
+            "基金规模(份)": ["27,878,086,664.00", "8,880,000,000.00"],
+        }
+    )
+    monkeypatch.setattr(sources.pl, "read_excel", lambda *a, **k: fake)
+    out = sources.fetch_official_shares(
+        [date(2026, 11, 20)], {"159338": "159338.SZ", "159351": "159351.SZ"}
+    )
+    assert out[date(2026, 11, 20)] == {
+        "159338": pytest.approx(27_878_086_664.0),
+        "159351": pytest.approx(8_880_000_000.0),
+    }
 
 
 def test_nav_depth_is_shallow_once_history_exists(tmp_path, monkeypatch):
@@ -376,11 +413,8 @@ def test_refresh_then_snapshot_is_read_only(tmp_path, monkeypatch):
     )
     svc = make_service(tmp_path, repo)
     monkeypatch.setattr(service, "cn_now", lambda: NOW_CLOSE)
-    monkeypatch.setattr(service, "is_trading_day", lambda now: True)
-    # 份额仍是前一交易日 → 当日 share_pending
-    monkeypatch.setattr(
-        sources, "fetch_f84", lambda symbols: ({"510300": 110.0, "159919": 210.0}, [])
-    )
+    # 官方还没披露当日份额 → 当日 share_pending
+    monkeypatch.setattr(sources, "fetch_official_shares", lambda days, symbols: {})
     monkeypatch.setattr(
         sources,
         "fetch_nav",
@@ -399,12 +433,21 @@ def test_refresh_then_snapshot_is_read_only(tmp_path, monkeypatch):
     assert latest["primary_flow"].to_list() == [None, None]
 
     # GET 纯读: 任何外采都视为失败
-    monkeypatch.setattr(sources, "fetch_f84", lambda symbols: pytest.fail("GET 不应请求 f84"))
+    monkeypatch.setattr(
+        sources, "fetch_official_shares", lambda days, symbols: pytest.fail("GET 不应请求官方份额")
+    )
     monkeypatch.setattr(sources, "fetch_nav", lambda code, **kwargs: pytest.fail("GET 不应请求净值"))
     snapshot = svc.snapshot()
 
     assert snapshot["upstream"]["state"] == "ready"
-    assert snapshot["estimate"] == {"status": "not_implemented"}
+    # 当日估算在 refresh 里算过一次; 无历史序列 → no_baseline, 不填假数
+    assert snapshot["estimate"]["status"] == "no_baseline"
+    assert snapshot["estimate"]["value"] is None
+    # 分类独立估算随快照一并返回; 无历史 → 各分类同样不给金额
+    cats = snapshot["estimate"]["categories"]
+    assert isinstance(cats, dict) and cats
+    assert all(c["value"] is None for c in cats.values())
+    assert snapshot["estimate"]["as_of"] == NOW_CLOSE.isoformat()
     assert snapshot["latest_date"] == DAY18.isoformat()
     assert snapshot["quality"]["pending"] == 2
     by_code = {etf["code"]: etf for etf in snapshot["etfs"]}

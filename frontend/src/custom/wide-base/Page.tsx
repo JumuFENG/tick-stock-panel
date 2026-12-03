@@ -5,6 +5,7 @@ import { Activity, AlertTriangle, BarChart3, Database, LineChart, RefreshCw } fr
 import {
   api,
   type WideBaseCategory,
+  type WideBaseEstimate,
   type WideBaseEtf,
   type WideBaseFlowSeries,
   type WideBaseOverview,
@@ -104,6 +105,28 @@ function fmtTime(iso: string | null | undefined): string {
 
 function win(windows: WideBaseWindows | undefined, n: string): WideBaseWindow {
   return windows?.[n as keyof WideBaseWindows] ?? { value: null, covered: 0, total: 0 }
+}
+
+/**
+ * 把当日估算作为额外一点追加到历史序列末尾 (单位已换算成亿元)。
+ * 仅当估算有金额、且其日期晚于序列最后一日时追加 — 若当日实际值已入库,
+ * series 末日就是今天, 此时不追加, 避免重复。
+ */
+function appendEstimate(
+  dates: string[],
+  values: (number | null)[],
+  estimate: WideBaseEstimate | undefined,
+  cat?: string,
+): { dates: string[]; values: (number | null)[]; estimatedLast: boolean } {
+  const est = cat ? estimate?.categories?.[cat] : estimate
+  if (est?.value == null || !est.as_of) return { dates, values, estimatedLast: false }
+  const day = est.as_of.slice(0, 10)
+  if (dates.length && dates[dates.length - 1] >= day) return { dates, values, estimatedLast: false }
+  return {
+    dates: [...dates, day],
+    values: [...values, est.value / 1e8],
+    estimatedLast: true,
+  }
 }
 
 function qualityOf(code: string) {
@@ -253,9 +276,9 @@ export function WideBase() {
           ) : (
             <>
               <KpiRow data={data} />
-              <DailyNetBar series={data.series} />
-              <LinkageChart series={data.series} />
-              <CategoryTable categories={data.categories} />
+              <DailyNetBar series={data.series} estimate={data.estimate} />
+              <LinkageChart series={data.series} estimate={data.estimate} />
+              <CategoryTable categories={data.categories} estimate={data.estimate} />
               <EtfTable etfs={etfs} navList={navList} />
               <ScheduleCard data={data} />
             </>
@@ -283,38 +306,63 @@ function kpiTone(v: number | null): 'bull' | 'bear' | 'neutral' {
   return v == null ? 'neutral' : v > 0 ? 'bull' : v < 0 ? 'bear' : 'neutral'
 }
 
+const EST_STATUS: Record<string, string> = {
+  warmup: '开盘预热中',
+  no_session: '非交易时段',
+  no_today: '当日无成交',
+  no_baseline: '基线不足',
+  degenerate: '数据异常',
+  normal: '正常波动',
+  no_direction: '方向不明',
+  error: '估算失败',
+  not_implemented: '点更新',
+}
+const EST_CONF: Record<string, string> = { high: '高置信', medium: '中置信', low: '低置信' }
+
+export function kpiView(data: WideBaseOverview) {
+  const { kpi, session } = data
+  const est = data.estimate
+  const currentReady = kpi.current.value != null && kpi.current.covered > 0
+  const isTradingDay = session.is_trading_day
+  const computedToday = isTradingDay && currentReady && kpi.current.date === data.today
+  // 不适用才隐藏 (非交易日 / 当日已算出); 适用但未达门槛时仍显示卡片, 金额为「—」
+  const showEstimate = isTradingDay && !computedToday
+  const hasValue = showEstimate && est?.value != null
+  const latest = kpi.current.value != null ? kpi.current : kpi.previous
+  return {
+    showEstimate,
+    estimateValue: hasValue ? est.value : null,
+    estimateSub: hasValue
+      ? `二级估算 · ${EST_CONF[est.confidence ?? ''] ?? '估算'}`
+      : EST_STATUS[est?.status ?? ''] ?? '估算中',
+    latestValue: latest.value,
+    latestDate: latest.date ?? '—',
+  }
+}
+
 function KpiRow({ data }: { data: WideBaseOverview }) {
   const { kpi } = data
-  const actual = data.session.state === 'closed' && kpi.current.value != null && kpi.current.covered > 0
+  const { showEstimate, estimateValue, estimateSub, latestValue, latestDate } = kpiView(data)
   const cells = [
+    ...(showEstimate
+      ? [<KpiCell key="estimate" label="当日估算" value={fmtYi(estimateValue)} sub={estimateSub} tone={kpiTone(estimateValue)} />]
+      : []),
     <KpiCell
-      key="current"
-      label="当日净买卖"
-      value={actual ? fmtYi(kpi.current.value) : '估算中'}
-      sub={`${kpi.current.date ?? '—'} · ${actual ? '实际值' : '份额待披露'}`}
-      tone={actual ? kpiTone(kpi.current.value) : 'neutral'}
+      key="latest"
+      label="最新交易日"
+      value={fmtYi(latestValue)}
+      sub={latestDate}
+      tone={kpiTone(latestValue)}
     />,
   ]
-  // 已收盘且拿到当日实际份额 → 显示实际值并隐藏上一日; 否则估算占位 + 上一日买卖额
-  if (!actual) {
-    cells.push(
-      <KpiCell
-        key="previous"
-        label="上一日净买卖"
-        value={fmtYi(kpi.previous.value)}
-        sub={kpi.previous.date ?? '—'}
-        tone={kpiTone(kpi.previous.value)}
-      />,
-    )
-  }
   KPI_WINDOWS.forEach(w => {
     const cell = kpi.windows[w.key]
     cells.push(
       <KpiCell
         key={w.key}
-        label={`${w.label}净买卖`}
+        label={`${w.label}累计`}
         value={fmtYi(cell.value)}
-        sub={`覆盖 ${cell.covered}/${cell.total} 日`}
+        sub={`共${cell.covered}/${cell.total}个交易日`}
         tone={kpiTone(cell.value)}
       />,
     )
@@ -360,11 +408,12 @@ function useEChart(option: echarts.EChartsOption) {
   return ref
 }
 
-function DailyNetBar({ series }: { series: WideBaseFlowSeries }) {
+function DailyNetBar({ series, estimate }: { series: WideBaseFlowSeries; estimate: WideBaseEstimate }) {
   const ct = useChartTheme()
   const option = useMemo<echarts.EChartsOption>(() => {
-    const dates = series.dates.slice(-21)
-    const values = series.total.slice(-21).map(v => (v == null ? null : v / 1e8))
+    const withEst = appendEstimate(series.dates.slice(-21), series.total.slice(-21).map(v => (v == null ? null : v / 1e8)), estimate)
+    const dates = withEst.dates
+    const values = withEst.values
     return {
       animation: false,
       grid: { left: 52, right: 16, top: 12, bottom: 28 },
@@ -379,7 +428,8 @@ function DailyNetBar({ series }: { series: WideBaseFlowSeries }) {
           if (!p) return ''
           const v = values[p.dataIndex]
           const shown = v == null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}`
-          return `${dates[p.dataIndex] ?? ''}<br/>净买卖 <b style="color:${v == null ? ct.text : v >= 0 ? BULL : BEAR}">${shown}</b> 亿元`
+          const tag = withEst.estimatedLast && p.dataIndex === dates.length - 1 ? ' · 二级估算' : ''
+          return `${dates[p.dataIndex] ?? ''}<br/>净买卖 <b style="color:${v == null ? ct.text : v >= 0 ? BULL : BEAR}">${shown}</b> 亿元${tag}`
         },
       },
       xAxis: {
@@ -397,20 +447,26 @@ function DailyNetBar({ series }: { series: WideBaseFlowSeries }) {
       series: [{
         type: 'bar',
         barMaxWidth: 20,
-        data: values.map(v => ({ value: v, itemStyle: { color: v == null ? ct.border : v >= 0 ? BULL : BEAR } })),
+        data: values.map((v, i) => ({
+          value: v,
+          itemStyle: {
+            color: v == null ? ct.border : v >= 0 ? BULL : BEAR,
+            opacity: withEst.estimatedLast && i === values.length - 1 ? 0.55 : 1,
+          },
+        })),
       }],
     } as unknown as echarts.EChartsOption
-  }, [series, ct])
+  }, [series, estimate, ct])
   const ref = useEChart(option)
   return (
     <section className="rounded-card border border-border bg-surface p-3">
-      <SectionTitle icon={BarChart3} title="全部品种 · 每日净买卖合计（近21个交易日，亿元）" />
+      <SectionTitle icon={BarChart3} title="全部品种 · 每日净买卖合计（近21个交易日，亿元，末柱为当日估算）" />
       <div ref={ref} className="h-[220px] w-full" />
     </section>
   )
 }
 
-function LinkageChart({ series }: { series: WideBaseFlowSeries }) {
+function LinkageChart({ series, estimate }: { series: WideBaseFlowSeries; estimate: WideBaseEstimate }) {
   const ct = useChartTheme()
   const [choiceIdx, setChoiceIdx] = useState(0)
   const [range, setRange] = useState<number>(120)
@@ -445,6 +501,11 @@ function LinkageChart({ series }: { series: WideBaseFlowSeries }) {
       const v = series.holdings[start + i]
       return v == null ? null : v / 1e8
     })
+    const withEst = appendEstimate([...shown], [...qs], estimate, choice.category)
+    const axis = withEst.dates
+    const flow = withEst.values
+    const candle = withEst.estimatedLast ? [...ks, [null, null, null, null]] : ks
+    const hold = withEst.estimatedLast ? [...hs, null] : hs
     return {
       animation: false,
       axisPointer: { link: [{ xAxisIndex: [0, 1] }], lineStyle: { color: ct.crosshair } },
@@ -454,12 +515,12 @@ function LinkageChart({ series }: { series: WideBaseFlowSeries }) {
       ],
       xAxis: [
         {
-          type: 'category', data: shown, gridIndex: 0, boundaryGap: true,
+          type: 'category', data: axis, gridIndex: 0, boundaryGap: true,
           axisLine: { lineStyle: { color: ct.border } }, axisTick: { show: false },
           axisLabel: { color: ct.text, fontSize: 10 },
         },
         {
-          type: 'category', data: shown, gridIndex: 1,
+          type: 'category', data: axis, gridIndex: 1,
           axisLine: { lineStyle: { color: ct.border } }, axisTick: { show: false },
           axisLabel: { show: false },
         },
@@ -492,15 +553,21 @@ function LinkageChart({ series }: { series: WideBaseFlowSeries }) {
       ],
       series: [
         {
-          name: '指数K线', type: 'candlestick', xAxisIndex: 0, yAxisIndex: 0, data: ks,
+          name: '指数K线', type: 'candlestick', xAxisIndex: 0, yAxisIndex: 0, data: candle,
           itemStyle: { color: BULL, color0: BEAR, borderColor: BULL, borderColor0: BEAR },
         },
         {
           name: '净买入', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 12,
-          data: qs.map(v => ({ value: v, itemStyle: { color: v == null ? ct.border : v >= 0 ? BULL : BEAR } })),
+          data: flow.map((v, i) => ({
+            value: v,
+            itemStyle: {
+              color: v == null ? ct.border : v >= 0 ? BULL : BEAR,
+              opacity: withEst.estimatedLast && i === flow.length - 1 ? 0.55 : 1,
+            },
+          })),
         },
         {
-          name: '累计持仓', type: 'line', xAxisIndex: 1, yAxisIndex: 2, data: hs,
+          name: '累计持仓', type: 'line', xAxisIndex: 1, yAxisIndex: 2, data: hold,
           showSymbol: false, lineStyle: { color: '#3B82F6', width: 1.5 }, itemStyle: { color: '#3B82F6' },
         },
       ],
@@ -510,18 +577,19 @@ function LinkageChart({ series }: { series: WideBaseFlowSeries }) {
         textStyle: { color: ct.tooltipText, fontSize: 11 },
         formatter: (params: any) => {
           const i = Array.isArray(params) ? (params[0]?.dataIndex ?? 0) : 0
-          const k = ks[i]
+          const k = candle[i]
           const ohlc = k && k[0] != null ? `开${k[0]} 高${k[3]} 低${k[2]} 收${k[1]}` : ''
-          const q = qs[i]
-          const h = hs[i]
+          const q = flow[i]
+          const h = hold[i]
           const qShown = q == null ? '—' : `${q >= 0 ? '+' : ''}${q.toFixed(2)}`
-          return `<div style="font-size:11px"><b>${shown[i] ?? ''}</b>${ohlc ? ` &nbsp;${ohlc}` : ''}`
-            + `<br/>净买入 <b style="color:${q == null ? ct.text : q >= 0 ? BULL : BEAR}">${qShown}</b> 亿元`
+          const tag = withEst.estimatedLast && i === axis.length - 1 ? ' · 二级估算' : ''
+          return `<div style="font-size:11px"><b>${axis[i] ?? ''}</b>${ohlc ? ` &nbsp;${ohlc}` : ''}`
+            + `<br/>净买入 <b style="color:${q == null ? ct.text : q >= 0 ? BULL : BEAR}">${qShown}</b> 亿元${tag}`
             + `<br/>累计持仓 <b>${h == null ? '—' : h.toFixed(0)}</b> 亿元</div>`
         },
       },
     } as unknown as echarts.EChartsOption
-  }, [series, klineByDate, choice.category, range, ct])
+  }, [series, klineByDate, choice.category, range, estimate, ct])
   const ref = useEChart(option)
 
   return (
@@ -559,7 +627,7 @@ function LinkageChart({ series }: { series: WideBaseFlowSeries }) {
   )
 }
 
-function CategoryTable({ categories }: { categories: WideBaseCategory[] }) {
+function CategoryTable({ categories, estimate }: { categories: WideBaseCategory[]; estimate: WideBaseEstimate }) {
   return (
     <section className="rounded-card border border-border bg-surface">
       <header className="border-b border-border px-4 py-2 text-xs font-medium text-foreground">分类汇总</header>
@@ -568,7 +636,7 @@ function CategoryTable({ categories }: { categories: WideBaseCategory[] }) {
           <thead className="text-muted">
             <tr className="border-b border-border">
               <th className="px-3 py-1.5 text-left font-normal">分类</th>
-              <th className="px-3 py-1.5 text-right font-normal">当日净申购</th>
+              <th className="px-3 py-1.5 text-right font-normal" title="当日二级估算净买卖；无估算显示 —">当日净买卖(估)</th>
               <th className="px-3 py-1.5 text-right font-normal">有效/只数</th>
               {WINDOWS.map(n => (
                 <th key={n} className="px-3 py-1.5 text-right font-normal">近{n}日</th>
@@ -577,10 +645,18 @@ function CategoryTable({ categories }: { categories: WideBaseCategory[] }) {
             </tr>
           </thead>
           <tbody>
-            {categories.map(cat => (
+            {categories.map(cat => {
+              const est = estimate.categories?.[cat.name]
+              const estValue = est?.value ?? null
+              return (
               <tr key={cat.name} className="border-b border-border/60 last:border-0">
                 <td className="px-3 py-1.5 text-foreground">{cat.name}</td>
-                <td className={cn('px-3 py-1.5 text-right font-mono', priceColorClass(cat.primary_flow))}>{fmtYi(cat.primary_flow)}</td>
+                <td
+                  className={cn('px-3 py-1.5 text-right font-mono', priceColorClass(estValue))}
+                  title={estValue == null ? (EST_STATUS[est?.status ?? ''] ?? '估算中') : `${EST_CONF[est?.confidence ?? ''] ?? ''} · 二级估算`}
+                >
+                  {fmtYi(estValue)}
+                </td>
                 <td className="px-3 py-1.5 text-right font-mono text-muted">
                   {cat.valid}/{cat.codes}{cat.pending ? ` · 待更新 ${cat.pending}` : ''}
                 </td>
@@ -589,7 +665,8 @@ function CategoryTable({ categories }: { categories: WideBaseCategory[] }) {
                 ))}
                 <td className={cn('px-3 py-1.5 text-right font-mono', priceColorClass(cat.median_change_pct))}>{fmtPct(cat.median_change_pct)}</td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       </div>

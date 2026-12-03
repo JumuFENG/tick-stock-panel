@@ -2962,7 +2962,6 @@ export interface WideBaseOverview {
   categories: WideBaseCategory[]
   etfs: WideBaseEtf[]
   windows: WideBaseWindows
-  /** KPI 行: 当日 / 上一日 (当前日之前最近有数日) / 5·21·120·242 日窗口 */
   kpi: {
     current: WideBaseWindow & { date: string | null }
     previous: WideBaseWindow & { date: string | null }
@@ -2970,7 +2969,8 @@ export interface WideBaseOverview {
   }
   series: WideBaseFlowSeries
   quality: { ok: number; pending: number; missing: number; split_merge: number }
-  estimate: { status: string }
+  /** 当日二级层估算 (盘中/盘后 refresh 时算一次); value 单位=元, null=不给金额。categories 为各分类独立估算 */
+  estimate: WideBaseEstimate
   refresh_state: {
     last_at: string | null
     last_result: WideBaseRefreshResult | null
@@ -2983,6 +2983,24 @@ export interface WideBaseOverview {
       [key: string]: unknown
     }
   }
+}
+
+export interface WideBaseEstimate {
+  status: 'ok' | 'warmup' | 'no_session' | 'no_today' | 'no_baseline' | 'degenerate' | 'normal' | 'no_direction' | 'error' | 'not_implemented'
+  value: number | null
+  confidence: 'high' | 'medium' | 'low' | null
+  as_of: string
+  basis: {
+    elapsed_ratio?: number
+    surge_ratio?: number
+    excess?: number
+    baseline_days?: number | null
+    position_pct?: number | null
+    index_pct?: number | null
+    vwap?: number | null
+    signal?: number
+  }
+  categories?: Record<string, WideBaseEstimate>
 }
 
 // ===== API surface =====

@@ -48,34 +48,32 @@ deep_start  "20210812"
 
 ### 3.2 之后的更新：本项目自维护
 
-**份额：东财 `push2` 的 `f84`（份），靠「值变了」判定新披露**
+**份额：交易所官方日频数据，每行自带交易日**
 
-实测证据（2026-11-18 20:44）：
+基金份额/净值披露时间不固定（17 点到 22 点都可能），不能用「抓取时刻」猜归属日。实测证据（2026-11-20）：
 
-| 代码 | f84 当前值 | 上游缓存 20261117 | 上游缓存 20261116 |
-| --- | --- | --- | --- |
-| 510300 | 48,343,087,600 | 48,343,087,700 | 47,001,187,700 |
-| 159919 | 14,200,416,768 | 14,200,416,676 | 13,838,616,676 |
-| 560050 | 2,139,934,400 | 2,139,934,400 | 2,147,434,400 |
+| 代码 | f84「11-19 18:40」 | 上游官方 11-18 | f84「11-20 15:10」 | 上游官方 11-19 |
+| --- | --- | --- | --- | --- |
+| 510300 | 49,684,087,808 | 49,684,087,700 | 51,540,787,712 | 51,540,787,700 |
+| 159919 | 14,191,416,576 | 14,191,416,676 | 16,186,716,672 | 16,186,716,676 |
 
-结论：**`f84` 是「最近一次已披露的日终份额」，不是「T 日份额」**。T 日收盘后它的值仍是 T−1；等基金公司披露后才跳到 T。`f86` 是行情快照时间戳（16:11），不是份额日期，不能用来给份额打日期。
+`f84` 整体错位一个交易日（东财 `f86` 只是行情快照时间戳 16:11，不是份额日期）。所以**弃用 f84**，改用交易所官方源：
 
-所以更新规则只有一条：
+- 沪市：`https://query.sse.com.cn/commonQuery.do`，`sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L&STAT_DATE=YYYY-MM-DD`，取 `SEC_CODE` / `TOT_VOL`（万份→份）/ `STAT_DATE`（行内日期须与请求日一致，防接口兜底）。
+- 深市：`https://www.szse.cn/api/report/ShowReport`，`SHOWTYPE=xlsx&CATALOGID=scsj_fund_jjgm&TABKEY=tab1&txtStart/txtEnd=YYYY-MM-DD&jjlb=ETF`，xlsx 列「日期 / 基金代码 / 基金规模(份)」，用 `pl.read_excel`（fastexcel）读，无需 akshare。
+
+更新规则：
 
 ```text
-请求 34 只的 f84：任意时刻均可，唯一禁止窗口是交易日 09:15–09:30
-   （此时「最近一个已收盘交易日」归属不明: 可能是 T, 也可能是尚未披露的 T−1）
-若 value != 已存的最近一日份额  → 写入「最近一个已收盘交易日」的份额, source=f84
-   （盘中 → 当日的前一交易日; 当日 15:10 之后 → 当日）
-若 value == 已存值（整批都不变） → 不写、不报错, 页面显示「份额待更新」
+起点 = 各 code 已有份额最后日期的最小值; 请求 (起点, 今天] 的交易日 (最多 60 天)
+官方行自带交易日 → 直接按该日期写盘, source=sse|szse
+某市场某日接口失败 → 只影响该市场该日; 缺失留给 _recompute 标 pending, 不填 0
+每次 refresh 清理历史 f84 行 (日期是猜的, 不可信), 用官方数据重建
 ```
 
-> 盘中读到的一定是前一交易日的份额（T 日尚未收盘），所以盘中打开页面也能补上 T−1，不必等到晚上。
-
-- 不用「全池同值」当异常：整批不变就是**未披露**，是常态（实测当日 19:52 上游最新仍为 T−1）。
-- 两道防错护栏：①交易日探针返回未知 → 不写份额；②本地日线的最新日期比今天落后超过 1 个交易日 → 无法判定「最近已收盘交易日」，不写份额，标 `calendar_stale`（宁可 pending，也不把周二的份额记到周五）。
-- 不做插值、不补中间日期。缺口 >1 个交易日时，只把最新值写到「最近已收盘交易日」并标 `share_gap`（页面显示「份额日期推算」）；缺口期间保持空缺，窗口按实际有效天数显示 `部分覆盖 (n/N)`。写入后缺口即闭合，下一天恢复正常精确判定。
-- f84 请求失败/字段缺失 → 保留旧值，`share_pending`，不写成缺失以外的东西。
+- 不做插值、不补中间日期。缺口期间保持空缺，窗口按实际有效天数显示 `部分覆盖 (n/N)`。
+- 官方数据与上游缓存逐只一致（510300 11-19 = 51,540,787,700）。修正前本地 11-19 `primary_flow` 合计 136.925 亿（实为 11-18 的值），修正后 **487.313 亿，与上游一致**。
+- `gap` 仅在本地已有份额的上一日期 ≠ 日历前一交易日时标 true（提示缺口），官方数据自带日期，不再靠推算。
 
 **净值：`api.fund.eastmoney.com/f10/lsjz`（`FSRQ`/`DWJZ`）**
 
@@ -157,10 +155,10 @@ Page.tsx        React.lazy
 ```
 1. 头部：数据时刻、口径徽章、覆盖率、`最近份额日`、更新按钮、固定免责声明。
 2. 进入页面：若当天没有触发过（`sessionStorage` 按日期打标）→ `POST /refresh` 再 `GET`；否则只 `GET`。**没有 `refetchInterval`、不挂 SSE 失效**。盘后/盘前由后台任务负责，不依赖页面打开；**估算只在交易时段尝试**（二期）。
-3. 总览卡：34 只当日一级净申购合计、5/20/60 累计、有效/待更新只数。
-4. 分类表：分类、当日 `Σ primary_flow`、有效只数、5/20/60、分类内涨跌幅中位数。
+3. KPI 为 5 张固定卡 + 按需出现的「当日估算」卡：交易日当日未算出时显示 — 有估算值则显示金额，未达门槛（`normal` 放量不足 / `warmup` / `no_baseline` 等）显示「—」并在副行给状态；非交易日或当日已算出时整卡隐藏。「最新交易日」显示最后一个已算出交易日的净买卖，副行只标日期；后 4 张为 5/21/120/242 日累计，副行「共 x/x 个交易日」。固定卡缺失为「—」。
+4. 分类表：分类、当日二级估算净买卖（`estimate.categories[分类]`，见 §6）、有效只数、5/20/60、分类内涨跌幅中位数。
 5. ETF 明细表：代码/名称/分类/最新收盘/涨跌幅/成交额/份额/份额变化/净值/份额净申购/质量标记；点代码 `openStockPreview`。
-6. 当日估算占位卡：「第二阶段提供（异常放量触发）」，不显示任何数字。
+6. 当日估算作为额外一点追加到「每日净买卖合计」「联动图」（估算日期晚于序列末日才追加，实际值入库后不重复）；半透明并标「二级估算」。
 7. 口径折叠区：公式、阈值、已知局限（份额披露滞后、缩量不关注、派生日历）。
 8. 定时任务状态：「盘后已更新 / 待盘后更新」「盘前补漏已检查」，数据来自 `refresh_state`/`schedule`。
 
@@ -170,34 +168,62 @@ Page.tsx        React.lazy
 
 **核心改动**（最小接线）：`frontend/src/lib/api.ts` 加 `WideBaseOverview` 类型 + `api.wideBaseOverview()` / `api.wideBaseRefresh()`（约 35 行）；`frontend/src/lib/queryKeys.ts` 加 `wideBaseOverview: ['wide-base-overview'] as const`。
 
-## 6. 二期：当日估算口径（一期只留空实现）
+## 6. 二期：当日估算口径（已实现）
 
-唯一入口 `estimate.py::compute(rows, snapshot) -> dict`，一期直接 `return {"status": "not_implemented"}`；`service` 把它原样塞进 `overview.estimate`，页面渲染占位卡。**不写桩数据、不写半成品公式。**
+唯一入口 `estimate.py::compute(ctx) -> dict`，纯计算（不读文件、不访问 repo、不外采）；`service` 在 `POST /refresh` 里备好 `ctx` 算一次，结果存进程内 `self._last_estimate`，`GET /overview` 纯读最近一次结果及其 `as_of`，进程重启后为空并提示「点更新」。页面把结果填进「当日净买卖」卡（未拿到一级实际份额时）。分类维度由 `estimate.py::compute_categories(...)` 独立跑同类逻辑，结果放在 `estimate["categories"]`（键=分类名，值结构同全局估算），随快照一并返回。
 
-二期公式（异常放量触发）：
+**数据分层**：当日信号只用二级层（当日 ETF 日线的 `amount`/`volume`/`close`，盘中为半日 bar）；一级申购历史只用来挑基线日与算仓位分位，不参与当日金额。两层绝不相加。
+
+**安静日基线**（取代原「近 20 日」）：持续下跌行情天天净买入，近 20 日基线会被国家队行为污染。改为：
 
 ```text
-baseline    = 近 20 个交易日日均成交额 × elapsed_ratio     # 今天「正常应有」的成交额
-surge_ratio = amount / baseline
-excess      = amount − baseline                            # 异常放量部分(元)
-vwap        = amount / volume
-direction   = sign(价格 − vwap)
-flow_est    = excess × direction   ，仅当 surge_ratio ≥ 1.5 且 excess ≥ 1 亿
-            = null (quality="normal") 未达门槛 → 正常波动, 不给方向与金额
+quiet_days = 近 2 年 (484 交易日) 中 |一级净买卖 total| 最小的底部 20%
+baseline   = 当日有 bar 的 ETF 在这些 quiet_days 的二级日成交额中位数 (元)  # 样本 <10 天 → no_baseline
+             # 必须与今日成交额同集合: 盘后批量同步未完成时若拿全池基线比少数已同步 ETF,
+             # surge_ratio 会被系统性压低成假阴性 (实测 1.39 vs 同集合 5.46)
 ```
 
-- 盘中 `amount`/`volume` 为 session-to-date，`elapsed_ratio = 已过连续竞价分钟 / 240`（9:30–11:30 + 13:00–15:00，15:00 封顶 1）；`elapsed_ratio < 0.25`（10:30 前）不给估算，标 `warmup`。
-- 无分钟数据，`elapsed_ratio` 是均匀近似：A 股成交 U 型，早盘均匀基线偏低 → 早盘会**高估**放量（假阳性偏多），故 10:30 前不算，10:30–11:30 页面标「早盘偏松」。
-- 盘后定版 bar 用同一公式（`价格=close`、`elapsed_ratio=1`），历史与当日可比。
-- 基线不足 20 个有效交易日 → `no_baseline`；`volume<=0`/缺 `amount` → `degenerate`；价格恰等于 VWAP → `flat`。
-- 阈值常量：`SURGE_MIN=1.5`、`MIN_EXCESS=1e8`、`BASELINE_DAYS=20`、`SESSION_MINUTES=240`、`WARMUP_MINUTES=60`、分类信号 `SIGNAL_MIN=3e8` 且同向放量 ≥2 只、单只信号 `SURGE_MIN=2.0` 且 `|flow_est|≥2e8`。
+**放量判定与方向**：
 
-二期落地时只在 `POST /refresh` 里算一次（首次进页面或手动更新），不引入轮询；`GET` 返回进程内最近一次估算结果及其 `as_of`，进程重启后为空并提示「点更新」。
+```text
+elapsed_ratio = 已过连续竞价分钟 / 240 (9:30–11:30 + 13:00–15:00, 15:00 封顶)
+expected      = baseline × elapsed_ratio
+surge_ratio   = 当日成交额 / expected
+excess        = 当日成交额 − expected
+vwap          = 当日成交额 / 当日成交量 / 100   # volume 单位=手(100份), 换成元/份才能和 close 比
+zone          = 沪深300 近 2 年收盘价分位: ≤0.30 低位买 / ≥0.70 高位卖 / 中间 0
+position      = 累计持仓 history.holdings 近 2 年分位: 同档
+direction     = 逆向推断: 区间主导, 仓位确认; 区间与仓位矛盾 → 0; VWAP 反向 → 降一档置信度
+flow_est      = excess × direction , 仅当 surge_ratio ≥1.5 且 excess ≥1 亿 且 direction≠0
+```
+
+- 数据不足/边界：`elapsed_ratio<0.25`（10:30 前）→ `warmup`；非交易日 → `no_session`；当日无 bar → `no_today`；基线不足 → `no_baseline`；`expected<=0` 或当日额 `<=0` → `degenerate`。
+- 未达放量门槛 → `normal`（`value=null`，正常波动）；放量但方向矛盾 → `no_direction`（不给金额）。
+- `no_baseline` 之外一律带 `basis`（`elapsed_ratio`/`surge_ratio`/`excess`/`baseline_days`/`position_pct`/`index_pct`/`vwap`/`signal`）供核查，标「估算」。
+- 无分钟数据，`elapsed_ratio` 是均匀近似：A 股成交 U 型，早盘均匀基线偏低会高估放量，故 10:30 前不算。
+- 盘后定版 bar 用同一公式（`elapsed_ratio=1`），历史与当日可比。
+- 阈值常量：`QUIET_WINDOW_DAYS=484`、`QUIET_QUANTILE=0.20`、`BASELINE_MIN_DAYS=10`、`SURGE_MIN=1.5`、`MIN_EXCESS=1e8`、`WARMUP_RATIO=0.25`、`ZONE_LOW=0.30`、`ZONE_HIGH=0.70`。
+
+**分类独立估算**：`compute_categories` 对每个分类单独跑上面的 `build_context + compute`：
+
+```text
+分类 bars   = 仅该分类 ETF 的日线 → 安静日基线、当日成交额都取自本分类, 不含其它分类
+安静日       = 沿用全局 (一级 total 底部 20%), 不用分类自己的一级序列
+指数分位     = 沿用沪深300 (无分类指数序列)
+仓位分位     = 该分类一级净买卖逐日累计和 (_cumulative) 的近 2 年分位
+              # 没有分类持仓市值序列, 用累计净买卖近似存量; 无分类历史时回退全局 holdings
+```
+
+- 各分类互不加总，也不按成交额摊派全局值；未达门槛的分类同样 `value=null`，前端显示「—」。
+- 前端把当日估算作为额外一点追加到「每日净买卖合计」和「联动图」：仅当 `estimate.value != null` 且估算日期晚于序列末日时追加（实际值入库后末日即当天，不重复追加）；末柱半透明并标「二级估算」。联动图分类视图取 `categories[分类]`，全市场视图取全局。分类汇总表「当日净买卖(估)」列取 `categories[分类].value`。
+- 守卫：分类名为空不参与；某分类当日无 bar → `no_today`，不影响其它分类。
+
+**降级**：沪深300 日线或估算计算任一失败 → 只写状态位并打日志，不阻断份额/净值主刷新。分钟数据到位后可把 `build_context` 的日基线换成分钟分时基线，`compute` 无需改。
 
 ## 7. 存储（`data/user_data/extensions/wide_base_flow/`，单文件原子替换）
 
 ```text
-shares.parquet  code, trade_date, shares, source(bootstrap|f84), observed_at, gap
+shares.parquet  code, trade_date, shares, source(bootstrap|sse|szse), observed_at, gap
 nav.parquet     code, trade_date, nav_unit, source, fetched_at
 daily.parquet   code, trade_date, open, high, low, close, volume, amount, change_pct,
                 shares, nav, share_change, primary_flow, quality, updated_at
@@ -215,14 +241,14 @@ meta.json       bootstrapped_at, bootstrap_source(路径/mtime/size), last_refre
 | --- | --- | --- |
 | 1 | `universe.py` + symbol 解析 | 34 只/12 类；份额缓存最新日代码全覆盖；未知代码归「未分类」且不丢弃；`instruments_etf` 缺 symbol 时跳过并记录 |
 | 2 | 首次导入 + `meta.json` | 样例 JSON → 行数正确；**第二次 refresh 不再读上游文件**（monkeypatch 断言）；坏 JSON 保留旧数据并报 `uninitialized`/错误，不清表 |
-| 3 | f84 自维护 | mock：值变化 → 写入「最近已收盘交易日」且 `source=f84`；值不变 → 不写且 `share_pending`；09:15–09:30 不请求；探针未知/日历落后 >1 交易日 → 不写且标 `calendar_stale`；隔多日 → 只写最新日 + `share_gap`；请求失败 → 保留旧值 |
+| 3 | 交易所官方份额 | mock：按接口返回的交易日落库 `source=sse` / `szse`；历史 f84 行被清理；官方未披露 → pending 不写 0；SSE 万份→份且行内日期不符则跳过 |
 | 4 | 净值 + B 层 | `(Δshares × nav)` 精确值；净值日期不符 → `nav_pending` + null；份额最新 < T → `share_pending` + null；折算守卫 → 0 + `split_merge`；缺份额 → null |
 | 5 | 交易日历派生 | 用 5 天样例日线：窗口只取并集日期；周末/节假日被跳过；本地为空 → `no_calendar`；不读取上游 `trade_days` |
 | 6 | 窗口/聚合 | null 不参与求和也不当 0；5/20/60 精确天数；不足标 `部分覆盖 (n/N)` |
 | 7 | `/overview` `/refresh` | 正常/未初始化/空库/并发 refresh（锁）/失败保留旧值；`GET` 不产生任何外采（mock 断言）；响应含 `as_of`/`quality`/`estimate.status` |
 | 8 | 定时任务 | 盘后窗口当天只跑一次；盘前缺数据才跑、齐了只记状态；同一天重启不重复；非窗口不动作 |
 | 9 | 前端 | `pnpm build`；进入页面只触发一次 POST（模拟二次挂载不重复）；无轮询；未初始化/待更新/部分覆盖/窄屏 |
-| 10 | 与上游对账 | 20261117 及更早，逐只核对份额、净值、`primary_flow` 与上游页面一致 |
+| 10 | 与上游对账 | 20261119 及更早，逐只核对份额、净值、`primary_flow` 与上游页面一致（11-19 全市场 487.313 亿）|
 
 ```bash
 cd backend && uv run --frozen pytest tests/test_wide_base_flow.py -q
@@ -233,16 +259,16 @@ cd .. && git diff --check
 
 ## 9. 已知风险与待确认
 
-1. **份额披露时点**：`f84` 收盘后仍是 T−1（实测），要等披露才跳。B 层当天大概率 `share_pending`，这是常态不是异常；页面必须写清楚，否则会被读成「没有净申购」。
-2. **披露延迟跨日**：若 T 日份额到 T+1 早上才出现，仍归 T（写「最近一个已收盘交易日」）。若多日未打开页面导致跳过披露日，最新值只能写到「最近已收盘交易日」并标「日期推算」；中间日保持空缺，窗口按有效天数显示部分覆盖。
-3. **f84 只有快照**：拿不到历史、拿不到份额日期，只能靠「值变了」定位；若某只 ETF 当日无变化（真实无申赎），也会显示「待更新」。这是可接受的保守误差。
+1. **份额披露时点**：官方源某日未披露时该日保持空缺，B 层标 `share_pending`；这是常态不是异常，页面必须写清楚，否则会被读成「没有净申购」。
+2. **披露延迟跨日**：官方行自带交易日，T 日份额 T+1 披露后仍归 T，不再推算。多日未打开页面时补齐最近 60 个交易日内所有缺口；更早的缺口保持空缺，窗口按有效天数显示部分覆盖。
+3. **官方源按日全量返回**：不依赖「值变了」定位，真实无申赎也能正确写入（份额不变但日期新增）。单次请求全市场约 900~1600 行，只保留池内 34 只。
 4. **31/34 只无本地日线**：首次 refresh 需回补（受 `kline.daily` 限频，可能数十秒）；`repo._assert_daily_usable` 在日线待修补时抛 `DailyIntegrityError`，须捕获并降级为缺失，不整页失败。
 5. **派生日历依赖本地日线**：长期不开页面、日线断更时窗口会短；页面用「部分覆盖」暴露，不补假日期。
 6. **净值接口限频**：34 只串行 ≥1s，首次约 1 分钟；失败只影响对应 ETF 的 B 层。
 7. **盘中不自动刷新**：份额/净值由盘后与盘前任务自动更新；盘中只在你点更新时刷新，页面数字会「停在那一刻」，必须显示 `as_of` 而不是假装实时。
 8. **分类映射需人工跟进**：上游新增标的时本扩展标「未分类」，CI 单测会报出来；不静默丢。
 9. **二期的成交压力代理**：`flow_est = 异常成交额 × ±1` 是上限不是净额，方向判定粗糙；必须与 B 层并列，永不写成「净申购」。
-10. **旧口径已废弃**：`f84` 不在二期参与估算、`_kline_cache.json` 一期不导入、上游 `trade_days` 不再作为日历。
+10. **旧口径已废弃**：`f84` 快照（日期错位）已移除、`_kline_cache.json` 一期不导入、上游 `trade_days` 不再作为日历。
 
 ## 10. 与仓库的触点
 

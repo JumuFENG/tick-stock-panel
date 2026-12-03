@@ -1,7 +1,7 @@
 """宽基动向: 采集、派生、聚合与只读快照。
 
 数据流:
-  一次性份额导入 (bootstrap) → 本项目 ETF 日线 → f84 份额 / lsjz 净值
+  一次性份额导入 (bootstrap) → 本项目 ETF 日线 → 交易所官方份额 (自带交易日) / lsjz 净值
   → 最近 60 个交易日的派生日线 (share_change / primary_flow / quality)
   → GET 只读本地 parquet。
 
@@ -24,10 +24,10 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import cn_now, in_continuous_session
-from app.services.trading_day import cached_verdict, is_trading_day
+from app.services.trading_day import cached_verdict
 
 from . import estimate, sources
-from .store import DAILY_SCHEMA, WideBaseStore
+from .store import DAILY_SCHEMA, SHARES_SCHEMA, WideBaseStore
 from .universe import ALL_CODES, CATEGORIES, UNKNOWN_CATEGORY, category_of
 
 logger = logging.getLogger(__name__)
@@ -36,13 +36,8 @@ WINDOWS = (5, 20, 60)
 KPI_WINDOWS = (5, 21, 120, 242)
 HISTORY_DAYS = 120
 POST_CLOSE = dt_time(15, 10)
-AUCTION_START = dt_time(9, 15)
-AUCTION_END = dt_time(9, 30)
 REFRESH_DEBOUNCE_S = 60.0
 BAR_SYNC_DAYS = HISTORY_DAYS * 2
-# 东财 f84 是 float32 量级的份额字段, 同一数值会来回读出差几十到几千份。
-# 相对容差 1e-6 约为该字段精度的 10 倍, 仍远小于任何真实申赎 (通常 ≥ 百万份)。
-_F84_NOISE = 1e-6
 
 _BAR_COLS = ["symbol", "date", "open", "high", "low", "close", "volume", "amount"]
 
@@ -60,6 +55,8 @@ class WideBaseService:
         self.store = WideBaseStore(self._data_dir)
         self._capset = capset
         self._refresh_lock = threading.Lock()
+        # 当日二级估算: 只在 refresh 里算一次, GET 纯读最近一次结果 (进程重启后为空)。
+        self._last_estimate: dict | None = None
         # 测试置 0, 避免 34 次净值请求真的等 34 秒。
         self.nav_interval = 1.0
 
@@ -187,6 +184,7 @@ class WideBaseService:
         nav_added = self._update_nav(now, codes, errors)
         include_today = today in bar_dates and now.weekday() < 5 and now.time() >= POST_CLOSE
         rows = self._recompute(calendar, bars, codes, now, include_today=include_today)
+        self._update_estimate(now, codes, bars)
 
         return {
             "ok": True,
@@ -433,30 +431,8 @@ class WideBaseService:
         return set(df["date"].to_list())
 
     # ------------------------------------------------------------------
-    # 份额 (f84)
+    # 份额 (交易所官方, 带交易日)
     # ------------------------------------------------------------------
-
-    def _last_closed_day(self, now: datetime, calendar: list[date], bar_dates: set[date]):
-        """返回 (最后已收盘交易日, 是否因无法判定而跳过)。"""
-        today = now.date()
-        weekday = now.weekday() < 5
-        if weekday and AUCTION_START <= now.time() < AUCTION_END:
-            return None, "auction_window"
-        past = [d for d in calendar if d < today]
-        if weekday and now.time() >= POST_CLOSE:
-            verdict = is_trading_day(now)
-            if verdict is None:
-                return None, "calendar_stale"
-            if verdict:
-                if today not in bar_dates:
-                    return None, "calendar_stale"
-                return today, None
-        if not past:
-            return None, "no_calendar"
-        last_closed = past[-1]
-        if not bar_dates or max(bar_dates) < last_closed:
-            return None, "calendar_stale"
-        return last_closed, None
 
     def _update_shares(
         self,
@@ -466,71 +442,56 @@ class WideBaseService:
         codes: list[dict],
         errors: list[str],
     ) -> int:
-        last_closed, reason = self._last_closed_day(now, calendar, bar_dates)
-        if last_closed is None:
-            if reason not in {"auction_window", "no_calendar"}:
-                errors.append(f"份额更新跳过: {reason}")
-            return 0
-
+        """用交易所官方份额补齐缺口; 官方行自带交易日, 不按抓取时刻猜日期。"""
         shares = self.store.load_shares()
-        latest: dict[str, date] = {}
+        # 旧 f84 行的日期是猜的 (整体错位一天), 不可信 — 清掉重建。
         if not shares.is_empty():
-            grouped = shares.group_by("code").agg(pl.col("trade_date").max())
-            latest = dict(zip(grouped["code"].to_list(), grouped["trade_date"].to_list(), strict=True))
+            shares = shares.filter(pl.col("source") != "f84")
 
-        pending = [entry for entry in codes if latest.get(entry["code"]) != last_closed]
-        if not pending:
+        # 起点取各 code 最后份额日期的最小值, 保证每只标的的缺口都被补齐。
+        start: date | None = None
+        if not shares.is_empty():
+            last = shares.group_by("code").agg(pl.col("trade_date").max())["trade_date"].to_list()
+            start = min(last)
+        days = [d for d in calendar if d <= now.date() and (start is None or d > start)][-60:]
+        if not days:
             return 0
 
-        index = calendar.index(last_closed) if last_closed in calendar else -1
-        prev_day = calendar[index - 1] if index > 0 else None
-
-        values, failed = sources.fetch_f84(
-            {entry["code"]: entry["symbol"] for entry in pending}
+        official = sources.fetch_official_shares(
+            days, {entry["code"]: entry["symbol"] for entry in codes}
         )
-        if failed:
-            errors.append(f"f84 获取失败: {', '.join(sorted(failed)[:10])}")
+        market = {entry["code"]: ("sse" if entry["symbol"].endswith(".SH") else "szse") for entry in codes}
+        prev_date: dict[str, date] = {}
+        if not shares.is_empty():
+            for row in shares.iter_rows(named=True):
+                code, day = row["code"], row["trade_date"]
+                if code not in prev_date or day > prev_date[code]:
+                    prev_date[code] = day
 
-        rows = []
+        rows: list[dict] = []
         observed = now.isoformat()
-        for entry in pending:
-            code = entry["code"]
-            value = values.get(code)
-            if value is None:
-                continue
-            old_value = None
-            old_date = None
-            if not shares.is_empty():
-                sub = shares.filter(pl.col("code") == code).sort("trade_date")
-                if not sub.is_empty():
-                    old_value = sub["shares"][-1]
-                    old_date = sub["trade_date"][-1]
-            if old_value is not None and abs(float(old_value) - value) <= max(1.0, value * _F84_NOISE):
-                # f84 是 float32 量级字段: 同一份额会读出几十份噪声, 不能当当日已更新
-                continue
-            rows.append(
-                {
-                    "code": code,
-                    "trade_date": last_closed,
-                    "shares": value,
-                    "source": "f84",
-                    "observed_at": observed,
-                    "gap": old_date is not None and old_date != prev_day,
-                }
-            )
+        for day in days:
+            index = calendar.index(day) if day in calendar else -1
+            cal_prev = calendar[index - 1] if index > 0 else None
+            for code, value in sorted(official.get(day, {}).items()):
+                old = prev_date.get(code)
+                if old is not None and old >= day:
+                    continue
+                rows.append(
+                    {
+                        "code": code,
+                        "trade_date": day,
+                        "shares": value,
+                        "source": market.get(code, "official"),
+                        "observed_at": observed,
+                        "gap": old is not None and old != cal_prev,
+                    }
+                )
+                prev_date[code] = day
 
         if not rows:
             return 0
-        incoming = pl.DataFrame(rows).cast(
-            {
-                "code": pl.Utf8,
-                "trade_date": pl.Date,
-                "shares": pl.Float64,
-                "source": pl.Utf8,
-                "observed_at": pl.Utf8,
-                "gap": pl.Boolean,
-            }
-        )
+        incoming = pl.DataFrame(rows).cast(SHARES_SCHEMA)
         merged = (
             pl.concat([shares, incoming]).unique(
                 subset=["code", "trade_date"], keep="last", maintain_order=True
@@ -727,6 +688,49 @@ class WideBaseService:
         self.store.save_daily(pl.DataFrame(rows).cast(DAILY_SCHEMA))
         return len(rows)
 
+    def _update_estimate(self, now: datetime, codes: list[dict], bars: dict[str, pl.DataFrame]) -> None:
+        """盘中/盘后只算一次二级估算; 任何取数失败都降级为状态位, 不影响主刷新。"""
+        try:
+            verdict = cached_verdict(now)
+            is_td = verdict if verdict is not None else now.weekday() < 5
+            session_state = "holiday" if not is_td else ("open" if in_continuous_session(now) else "closed")
+            index_closes: list[float] = []
+            try:
+                idx = self.repo.get_index_daily(
+                    "000300.SH",
+                    now.date() - timedelta(days=BAR_SYNC_DAYS),
+                    now.date(),
+                    columns=["date", "close"],
+                )
+                if not idx.is_empty() and "close" in idx.columns:
+                    index_closes = [float(v) for v in idx["close"].to_list() if v is not None]
+            except Exception as exc:  # noqa: BLE001 — 指数日线缺失只影响方向
+                logger.warning("wide-base: 估算用沪深300日线读取失败: %s", exc)
+            history = self.store.load_series_history()
+            ctx = estimate.build_context(
+                now=now,
+                session_state=session_state,
+                bars=bars,
+                history=history,
+                index_closes=index_closes,
+            )
+            result = estimate.compute(ctx)
+            result["categories"] = estimate.compute_categories(
+                now=now,
+                session_state=session_state,
+                bars=bars,
+                history=history,
+                index_closes=index_closes,
+                cat_by_code={
+                    entry["code"]: entry.get("category") or category_of(entry["code"])
+                    for entry in codes
+                },
+            )
+            self._last_estimate = result
+        except Exception as exc:  # noqa: BLE001 — 估算永不阻断份额/净值主流程
+            logger.warning("wide-base: 当日估算失败: %s", exc)
+            self._last_estimate = {"status": "error", "as_of": now.isoformat(), "value": None}
+
     # ------------------------------------------------------------------
     # 只读快照
     # ------------------------------------------------------------------
@@ -838,7 +842,7 @@ class WideBaseService:
             "kpi": kpi,
             "series": series,
             "quality": quality,
-            "estimate": estimate.compute(etfs, None),
+            "estimate": self._last_estimate or {"status": "not_implemented"},
             "refresh_state": {
                 "last_at": meta.get("last_refresh_at"),
                 "last_result": meta.get("last_refresh_result"),
