@@ -24,13 +24,16 @@ from app.config import settings
 from app.data_providers.capability_set import Cap, CapabilitySet
 from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import cn_today
-from app.parquet import parquet_glob
+from app.parquet import parquet_glob, scan_parquet_compat
 from app.repository import KlineRepository
 from app.services import index_sync, instrument_sync, kline_sync
 from app.services import preferences as _prefs
 from app.tickflow.pools import get_pool
 
 logger = logging.getLogger(__name__)
+
+# 回补落后指数/ETF 的交易日门槛: 更久没有数据的标的按停牌/退市处理, 不再反复从早期拉取。
+_LAG_RETRY_WINDOW = 21
 
 ProgressCb = Callable[..., None]
 
@@ -548,6 +551,45 @@ def run_now(
     pull_index = _prefs.get_pipeline_pull_index()
     pull_etf = _prefs.get_pipeline_pull_etf()
 
+    def _lagging_family(table_dir: str) -> tuple[list[str], _date | None]:
+        """按 symbol 找落后于族最新日的指数/ETF; 太久没数据的视为停牌/退市, 不回补。
+
+        门槛用族内已有的交易日序列而非自然日, 避免长假把活跃标的误判为退市;
+        窗口内掉队的才值得再拉一次。
+        """
+        family_dir = repo.store.data_dir / table_dir
+        if not any(family_dir.glob("**/*.parquet")):
+            return [], None
+        try:
+            frame = (
+                scan_parquet_compat(parquet_glob(family_dir))
+                .select(pl.col("symbol"), pl.col("date").cast(pl.Date))
+                .collect()
+            )
+            if frame.is_empty():
+                return [], None
+            days = sorted(frame["date"].unique().to_list())
+            reference = days[-1]
+            cutoff = days[-_LAG_RETRY_WINDOW] if len(days) >= _LAG_RETRY_WINDOW else days[0]
+            rows = (
+                frame.group_by("symbol")
+                .agg(pl.col("date").max().alias("latest"))
+                .filter((pl.col("latest") >= cutoff) & (pl.col("latest") < reference))
+                .sort("latest")
+                .iter_rows(named=True)
+            )
+            stale: list[str] = []
+            start: _date | None = None
+            for row in rows:
+                stale.append(row["symbol"])
+                if start is None or row["latest"] < start:
+                    start = row["latest"]
+            return stale, start
+        except Exception as e:  # noqa: BLE001
+            logger.warning("laggard detection failed for %s: %s", table_dir, e)
+            stage_errors.append(f"laggard detection ({table_dir}): {e}")
+            return [], None
+
     from app.data_providers import custom as custom_sources
     daily_provider = _prefs.get_daily_data_provider()
     daily_allowed = capset.has(Cap.KLINE_DAILY_BATCH) or (
@@ -596,6 +638,21 @@ def run_now(
                 _invalidate("index_instruments")
                 _invalidate("index_daily")
                 _invalidate("index_enriched")
+                # 族起点只看最新日, 单个掉队标的的历史缺口不会被增量覆盖: 再按
+                # symbol 补一次 (已挡掉停牌/退市), 起点取最早掉队日且不早于正常起点。
+                lagging, lag_start = _lagging_family("kline_index_enriched")
+                if lagging:
+                    emit("sync_index", 88, f"回补落后指数 {len(lagging)} 只…")
+                    written_index_daily += index_sync.sync_and_persist_index_daily(
+                        repo,
+                        capset,
+                        start_date=_dt.combine(min(lag_start, index_start), _dt.min.time()),
+                        end_date=_dt.combine(today, _dt.min.time()),
+                        symbols_override=lagging,
+                    )
+                    _invalidate("index_daily")
+                    _invalidate("index_enriched")
+                    logger.warning("指数日K回补 %d 只, 起点 %s: %s", len(lagging), lag_start, lagging[:10])
 
             if pull_etf:
                 emit("sync_index", 88, "同步 ETF 维表…")
@@ -653,6 +710,18 @@ def run_now(
                 emit("sync_index", 88, f"ETF 日K完成,{written_etf_daily} 行")
                 _invalidate("etf_instruments")
                 _invalidate("etf_daily")
+                lagging, lag_start = _lagging_family("kline_etf_enriched")
+                if lagging:
+                    emit("sync_index", 88, f"回补落后 ETF {len(lagging)} 只…")
+                    written_etf_daily += index_sync.sync_and_persist_etf_daily(
+                        repo,
+                        capset,
+                        start_date=_dt.combine(min(lag_start, etf_start), _dt.min.time()),
+                        end_date=_dt.combine(today, _dt.min.time()),
+                        symbols_override=lagging,
+                    )
+                    _invalidate("etf_daily")
+                    logger.warning("ETF 日K回补 %d 只, 起点 %s: %s", len(lagging), lag_start, lagging[:10])
 
             repo.refresh_index_views()
             emit(
