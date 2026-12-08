@@ -19,7 +19,7 @@ export type WidgetType =
   | 'indices' | 'kpi' | 'fund-flow' | 'distribution' | 'radar' | 'trend'
   | 'concept-rank' | 'industry-rank' | 'index-minute'
   | 'gainers' | 'losers' | 'turnover' | 'activity'
-  | 'ladder' | 'monitor' | 'ext-link'
+  | 'ladder' | 'monitor' | 'ext-link' | 'stock-timeline'
 
 export interface DashboardItem {
   /** 实例 id: 内置组件 = type; 外部链接 = ext-link-<seq> */
@@ -80,9 +80,12 @@ export function normalizeLayout(
     const r = it as Record<string, unknown>
     const t = typeof r.t === 'string' ? r.t : ''
     if (!isKnownType(t)) continue
-    // 内置组件单实例: 重复类型只保留首个
-    if (t !== 'ext-link' && seenTypes.has(t)) continue
-    const i = typeof r.i === 'string' && r.i ? r.i : (t === 'ext-link' ? `ext-link-${out.length}` : t)
+    // 内置组件单实例: 重复类型只保留首个; ext-link / stock-timeline 支持多实例
+    const multiInstance = t === 'ext-link' || t === 'stock-timeline'
+    if (!multiInstance && seenTypes.has(t)) continue
+    const i = typeof r.i === 'string' && r.i
+      ? r.i
+      : (multiInstance ? `${t}-${out.length}` : t)
     if (seenIds.has(i)) continue
     seenIds.add(i)
     seenTypes.add(t)
@@ -99,6 +102,18 @@ export function normalizeLayout(
       if (!url) continue // 外链缺合法 URL → 整项剔除
       const title = typeof p?.title === 'string' && p.title.trim() ? p.title.trim().slice(0, 30) : new URL(url).hostname
       item = { ...item, p: { title, url } }
+    } else if (t === 'stock-timeline') {
+      const p = (typeof r.p === 'object' && r.p !== null ? r.p : undefined) as Record<string, unknown> | undefined
+      const symbols = typeof p?.symbols === 'string'
+        ? [...new Set(p.symbols.split(',').map(s => s.trim().toUpperCase()).filter(s => /^[0-9]{6}\.(SH|SZ|BJ)$/.test(s)))].join(',')
+        : ''
+      const title = typeof p?.title === 'string' ? p.title.trim().slice(0, 30) : ''
+      const yAxis = p?.yAxis === 'auto' ? 'auto' : ''
+      const nextP: Record<string, string> = {}
+      if (symbols) nextP.symbols = symbols
+      if (title) nextP.title = title
+      if (yAxis) nextP.yAxis = yAxis
+      if (Object.keys(nextP).length > 0) item = { ...item, p: nextP }
     }
     out.push(item)
   }

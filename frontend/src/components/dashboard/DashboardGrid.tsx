@@ -19,19 +19,17 @@ import { useCallback, useMemo, type ReactNode } from 'react'
 import GridLayout, { useContainerWidth, setTransform, type Layout } from 'react-grid-layout'
 import { getPageScale } from '@/lib/pageZoom'
 
-/** RGL 2.x 的「容器被 transform: scale 缩放」定位策略 (包根未导出 createScaledStrategy,
- *  按 dist 内官方实现等价构造): 定位走 transform, 拖拽像素位移按 scale 换算回布局坐标。
- *  界面缩放挂在 #root (见 lib/pageZoom.ts), dashboard 网格在缩放层内, 不补偿则
- *  缩放≠100% 时拖拽跟手速度偏差 1/scale。 */
+/** RGL 2.x 缩放定位策略: 只声明 scale + transform 定位, 不提供 calcDragPosition。
+ *  RGL 会把 positionStrategy.scale 传给 DraggableCore(scale) 自动换算拖拽 delta,
+ *  并用默认路径 (clientRect/transformScale - parentRect/transformScale + scroll)
+ *  计算起点 — 这同时处理了 #root transform:scale 和网格容器偏移。
+ *  官方 createScaledStrategy 的 calcDragPosition 只做 (clientX-offsetX)/scale,
+ *  忽略 offsetParent 偏移, 网格不在原点时拖拽会跳位。 */
 function scaledStrategy(scale: number) {
   return {
     type: 'transform' as const,
     scale,
     calcStyle: (pos: Parameters<typeof setTransform>[0]) => setTransform(pos),
-    calcDragPosition: (clientX: number, clientY: number, offsetX: number, offsetY: number) => ({
-      left: (clientX - offsetX) / scale,
-      top: (clientY - offsetY) / scale,
-    }),
   }
 }
 import 'react-grid-layout/css/styles.css'
@@ -137,7 +135,11 @@ export function DashboardGrid({ ctx, items, onItemsChange, editing }: DashboardG
                   <div className="absolute inset-x-0 top-0 z-10 flex h-6 items-center justify-between rounded-t-card bg-surface/95 pl-2 pr-5 text-[10px] text-secondary shadow-sm">
                     <span className="flex min-w-0 items-center gap-1">
                       {Icon && <Icon className="h-3 w-3 shrink-0 text-accent" />}
-                      <span className="truncate">{def?.label ?? it.t}{it.t === 'ext-link' && it.p?.title ? ` · ${it.p.title}` : ''}</span>
+                      <span className="truncate">
+                        {def?.label ?? it.t}
+                        {it.t === 'ext-link' && it.p?.title ? ` · ${it.p.title}` : ''}
+                        {it.t === 'stock-timeline' && it.p?.title ? ` · ${it.p.title}` : ''}
+                      </span>
                     </span>
                     <button
                       type="button"

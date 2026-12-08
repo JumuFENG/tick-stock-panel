@@ -3039,6 +3039,16 @@ function listQuoteParams(extColumns?: string, includeEvents = false, asOf?: stri
   return params.size ? `?${params}` : ''
 }
 
+export interface TimelineCompareResponse {
+  date: string | null
+  data: Record<string, {
+    points: Array<{ time: string; price: number; change?: number }>
+    prev_close?: number | null
+    name?: string | null
+    source: 'cls' | 'timeshare' | 'minute' | 'none'
+  }>
+}
+
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
@@ -3809,6 +3819,13 @@ export const api = {
       source?: 'timeshare' | 'empty'
       prev_close?: number | null
     }>('/api/kline/timeshare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbols, date }),
+    }),
+  /** 多股同图分时: CLS 优先, 回落 timeshare/分钟K */
+  timelineCompare: (symbols: string[], date?: string) =>
+    request<TimelineCompareResponse>('/api/kline/timeline-compare', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ symbols, date }),

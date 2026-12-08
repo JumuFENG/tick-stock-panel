@@ -54,6 +54,7 @@ beforeEach(() => {
     openStock: vi.fn(),
     openAlert: vi.fn(),
     openDimension: vi.fn(),
+    patchItem: vi.fn(),
   }
 })
 

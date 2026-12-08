@@ -134,6 +134,20 @@ describe('normalizeDashboardLayout', () => {
     expect(items.map(it => it.i)).toEqual(['ext-1', 'ext-2'])
   })
 
+  it('stock-timeline supports multi-instance and normalizes symbols', () => {
+    const items = normalizeDashboardLayout({
+      v: 1,
+      items: [
+        { i: 'st-1', t: 'stock-timeline' as const, x: 0, y: 0, w: 6, h: 8, p: { symbols: '600519.SH, 000001.SZ,bad,600519.SH', title: 'T' } },
+        { i: 'st-2', t: 'stock-timeline' as const, x: 6, y: 0, w: 6, h: 8, p: { symbols: '' } },
+      ],
+    })
+    expect(items.map(it => it.i)).toEqual(['st-1', 'st-2'])
+    expect(items[0].p?.symbols).toBe('600519.SH,000001.SZ')
+    expect(items[0].p?.title).toBe('T')
+    expect(items[1].p).toBeUndefined()
+  })
+
   it('resolves overlapping coordinates from a saved blob (later item sinks)', () => {
     // 两项完全同格重叠的异常 blob → 后者下沉到不冲突行, 输出两两无重叠
     const items = normalizeDashboardLayout({

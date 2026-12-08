@@ -16,7 +16,7 @@ export const DAILY_DATA_QUERY_PREFIXES = new Set([
 
 /** 分钟落盘补拉后的体检与直接消费查询, 不影响日K/财务或独立的指数分钟数据。 */
 export const MINUTE_DATA_QUERY_PREFIXES = new Set([
-  'minute-gaps', 'minute-batch', 'kline-minute', 'kline-minute-range',
+  'minute-gaps', 'minute-batch', 'kline-minute', 'kline-minute-range', 'timeline-compare',
 ])
 
 /** 扩展数据写入后的结构、序列和列表消费方。日K仅刷新携带扩展列的查询。 */
@@ -169,6 +169,8 @@ export const QK = {
                              ['kline-minute-range', symbol, days] as const,
   timeshare:            (symbols: string[], date: string) =>
                              ['timeshare', date, [...symbols].sort().join(',')] as const,
+  timelineCompare:      (symbols: string[], date: string) =>
+                             ['timeline-compare', date, [...symbols].sort().join(',')] as const,
   indexDaily:           (symbol: string, start: string, end: string) =>
                              ['index-daily', symbol, start, end] as const,
   indexMinute:          (symbol: string, date?: string) =>
@@ -251,4 +253,6 @@ export const SSE_INVALIDATE_PREFIXES = [
   // 概念/行业分析的全市场快照 (#419): 后端读最新日内缓存, 行情更新后需重取,
   // 否则停留页面时板块聚合数值一直停留旧值。仅两页打开时才实际发请求。
   'market-snapshot',
+  // 看板多股分时叠加: 走行情 SSE 同步刷新, 不单独轮询。
+  'timeline-compare',
 ] as const

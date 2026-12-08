@@ -12,6 +12,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 import anyio
+import polars as pl
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from app.data_providers.base import ProviderRequestError
@@ -26,7 +27,7 @@ from app.price_limits import (
     parse_listing_date,
     price_limit_pct,
 )
-from app.services import kline_sync, minute_adjust, minute_gaps, timeshare, trading_day
+from app.services import cls_tlines, kline_sync, minute_adjust, minute_gaps, timeshare, trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -1152,6 +1153,122 @@ def get_timeshare(request: Request, body: dict):
         ),
         pref_key="minute_batch_compress",
     )
+
+
+@router.post("/timeline-compare")
+def get_timeline_compare(request: Request, body: dict):
+    """多股同图分时: 默认 CLS, 回落 timeshare/分钟K。只返回价格序列。"""
+    repo = request.app.state.repo
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for raw in body.get("symbols") or []:
+        s = str(raw).strip().upper()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        symbols.append(s)
+    if not symbols:
+        return {"date": None, "data": {}}
+    _reject_over_limit(symbols, "minute")
+
+    day_str = body.get("date")
+    day = date.fromisoformat(str(day_str)) if day_str else timeshare.latest_day(repo)
+    # 1) CLS 优先
+    cls_data = cls_tlines.fetch_tlines(symbols)
+    out: dict[str, dict] = {}
+    for sym, rows in cls_data.items():
+        points = []
+        for r in rows:
+            p = {"time": r["time"], "price": r["price"]}
+            if "change" in r:
+                p["change"] = r["change"]
+            points.append(p)
+        if points:
+            out[sym] = {"points": points, "source": "cls"}
+
+    # 2) 回落: timeshare / 分钟K (按资产类型分组)
+    missing = [s for s in symbols if s not in out]
+    if missing:
+        try:
+            by_type: dict[str, list[str]] = {}
+            for sym in missing:
+                by_type.setdefault(repo.resolve_asset_type(sym), []).append(sym)
+            provider, _ = timeshare.resolve_provider()
+            for asset_type, syms in by_type.items():
+                ts_df = pl.DataFrame()
+                if provider is not None:
+                    ts_df = timeshare.ensure_day(repo, day, syms, asset_type=asset_type)
+                else:
+                    ts_df = timeshare.read_day(repo, day, syms)
+                if ts_df.is_empty() or "symbol" not in ts_df.columns:
+                    continue
+                for part in ts_df.partition_by("symbol", maintain_order=True):
+                    sym = str(part["symbol"][0])
+                    pts = []
+                    for row in part.sort("datetime").iter_rows(named=True):
+                        dt = row.get("datetime")
+                        price = row.get("close")
+                        if dt is None or price is None:
+                            continue
+                        t = dt.strftime("%H:%M") if hasattr(dt, "strftime") else str(dt)[11:16]
+                        pts.append({"time": t, "price": float(price)})
+                    if pts:
+                        out[sym] = {"points": pts, "source": "timeshare"}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("timeline-compare timeshare fallback failed: %s", e)
+
+    missing = [s for s in symbols if s not in out]
+    if missing:
+        try:
+            by_type = {}
+            for sym in missing:
+                by_type.setdefault(repo.resolve_asset_type(sym), []).append(sym)
+            for asset_type, syms in by_type.items():
+                minute_df = repo.get_minute_batch(syms, day, asset_type=asset_type)
+                if minute_df.is_empty() or "symbol" not in minute_df.columns:
+                    continue
+                for part in minute_df.partition_by("symbol", maintain_order=True):
+                    sym = str(part["symbol"][0])
+                    pts = []
+                    for row in part.sort("datetime").iter_rows(named=True):
+                        dt = row.get("datetime")
+                        price = row.get("close")
+                        if dt is None or price is None:
+                            continue
+                        t = dt.strftime("%H:%M") if hasattr(dt, "strftime") else str(dt)[11:16]
+                        pts.append({"time": t, "price": float(price)})
+                    if pts:
+                        out[sym] = {"points": pts, "source": "minute"}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("timeline-compare minute fallback failed: %s", e)
+
+    # 补充 prev_close / name / change
+    for sym in symbols:
+        info = out.setdefault(sym, {"points": [], "source": "none"})
+        prev = _get_previous_closes(repo, sym, [day], repo.resolve_asset_type(sym)).get(day)
+        info["prev_close"] = prev
+        try:
+            stock_info = _get_stock_info(repo, sym) if repo.resolve_asset_type(sym) == "stock" else _get_asset_info(repo, sym, repo.resolve_asset_type(sym))
+            info["name"] = stock_info.get("name")
+        except Exception:  # noqa: BLE001
+            info["name"] = None
+        if prev and prev > 0:
+            for p in info["points"]:
+                p["change"] = (p["price"] - prev) / prev
+        # 过滤非连续竞价异常点 (保留 09:30-11:30, 13:00-15:00)
+        filtered = []
+        for p in info["points"]:
+            t = p.get("time", "")
+            if len(t) == 5 and t[2] == ":":
+                try:
+                    hm = int(t[:2]) * 100 + int(t[3:5])
+                except ValueError:
+                    continue
+                if (930 <= hm <= 1130) or (1300 <= hm <= 1500):
+                    filtered.append(p)
+        info["points"] = filtered
+
+    return {"date": str(day), "data": out}
 
 
 @router.get("/minute-range")

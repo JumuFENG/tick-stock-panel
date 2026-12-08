@@ -19,7 +19,7 @@ import { DashboardGrid } from '@/components/dashboard/DashboardGrid'
 import { AddWidgetPanel } from '@/components/dashboard/AddWidgetPanel'
 import { useDashboardLayout } from '@/components/dashboard/useDashboardLayout'
 import { DEFAULT_LAYOUT, widgetDef, type DashboardPreviewSource, type WidgetCtx } from '@/components/dashboard/registry'
-import { cloneItems, GRID_COLS, type WidgetType } from '@/components/dashboard/layout'
+import { cloneItems, GRID_COLS, type DashboardItem, type WidgetType } from '@/components/dashboard/layout'
 
 /** 兼容旧后端的预热标志; 同步/自动修复也会使统计暂不可用。 */
 export function isDataStatusPending(ds?: DataStatus): boolean {
@@ -59,16 +59,38 @@ export function Dashboard() {
   const resetDashLayout = useCallback(() => {
     setDashItems(cloneItems(DEFAULT_LAYOUT))
   }, [setDashItems])
-  /** 追加组件: 放到当前布局最底部; ext-link 用唯一 id 支持多实例 */
+  /** 追加组件: 放到当前布局最底部; ext-link/stock-timeline 用唯一 id 支持多实例 */
   const addDashWidget = useCallback((t: WidgetType, props?: Record<string, string>) => {
     const def = widgetDef(t)
     if (!def) return
-    // 内置组件单实例: 已存在则忽略
-    if (t !== 'ext-link' && dashItems.some(it => it.t === t)) return
+    const multiInstance = t === 'ext-link' || t === 'stock-timeline'
+    if (!multiInstance && dashItems.some(it => it.t === t)) return
     const maxY = dashItems.reduce((m, it) => Math.max(m, it.y + it.h), 0)
-    const id = t === 'ext-link' ? `ext-link-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}` : t
+    const id = multiInstance
+      ? `${t}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`
+      : t
     setDashItems([...dashItems, { i: id, t, x: 0, y: maxY, w: Math.min(def.defW, GRID_COLS), h: def.defH, p: props }])
   }, [dashItems, setDashItems])
+  const patchDashItem = useCallback((id: string, patch: Partial<Pick<DashboardItem, 'p'>>) => {
+    setDashItems(dashItems.map(it => it.i === id ? { ...it, ...patch } : it))
+  }, [dashItems, setDashItems])
+  const timelineSymbols = useMemo(() => {
+    const set = new Set<string>()
+    for (const it of dashItems) {
+      if (it.t !== 'stock-timeline') continue
+      for (const s of (it.p?.symbols ?? '').split(',')) {
+        const v = s.trim().toUpperCase()
+        if (/^[0-9]{6}\.(SH|SZ|BJ)$/.test(v)) set.add(v)
+      }
+    }
+    return [...set]
+  }, [dashItems])
+  const timelineQ = useQuery({
+    queryKey: QK.timelineCompare(timelineSymbols, ''),
+    queryFn: () => api.timelineCompare(timelineSymbols),
+    enabled: timelineSymbols.length > 0,
+    staleTime: 5_000,
+  })
   // 首次使用(无数据 + 未完成引导)自动弹窗: 同一会话只弹一次
   const [showWelcomeModal, setShowWelcomeModal] = useState(false)
   // 统计暂不可用时持续重查, 同步/自动修复结束后恢复真实统计并停止轮询。
@@ -218,6 +240,9 @@ export function Dashboard() {
     openAlert: (event, navList) => {
       if (event.symbol) setPreviewStock({ symbol: event.symbol, name: event.name ?? undefined, alert: event, source: 'alert', navList })
     },
+    patchItem: patchDashItem,
+    timelineCompare: timelineQ.data,
+    timelineCompareLoading: timelineQ.isLoading,
   }
 
   return (

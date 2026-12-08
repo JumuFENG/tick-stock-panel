@@ -107,7 +107,8 @@ export function AddWidgetPanel({
           <div className="mb-1.5 px-0.5 text-[10px] font-medium text-muted">内置组件</div>
           <div className="max-h-56 space-y-0.5 overflow-y-auto">
             {WIDGET_DEFS.filter(d => d.id !== 'ext-link').map(d => {
-              const placed = placedTypes.has(d.id)
+              const multi = d.id === 'stock-timeline'
+              const placed = !multi && placedTypes.has(d.id)
               return (
                 <button
                   key={d.id}
@@ -120,11 +121,12 @@ export function AddWidgetPanel({
                       ? 'cursor-default text-muted/50'
                       : 'cursor-pointer text-secondary hover:bg-elevated hover:text-foreground',
                   )}
-                  title={placed ? '已在布局中' : undefined}
+                  title={placed ? '已在布局中' : multi ? '可添加多个实例' : undefined}
                 >
                   <d.icon className="h-3.5 w-3.5 shrink-0 text-accent" />
                   <span className="flex-1 truncate">{d.label}</span>
                   {placed && <span className="text-[9px]">已添加</span>}
+                  {multi && <span className="text-[9px] text-muted">多实例</span>}
                 </button>
               )
             })}

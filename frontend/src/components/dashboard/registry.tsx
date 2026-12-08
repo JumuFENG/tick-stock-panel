@@ -9,8 +9,8 @@ import type { ReactNode } from 'react'
 import { lazy, Suspense, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { ArrowUpRight, BarChart3, BellRing, Flame, Gauge, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
-import { api, type AlertEvent, type OverviewMarket } from '@/lib/api'
+import { ArrowUpRight, BarChart3, BellRing, Flame, Gauge, Layers, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
+import { api, type AlertEvent, type OverviewMarket, type TimelineCompareResponse } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { fmtBigNum, priceColorClass } from '@/lib/format'
 import { toNavItems, type NavItem } from '@/lib/listNav'
@@ -26,6 +26,7 @@ import {
 import type { DashboardItem, WidgetType } from './layout'
 import { GRID_MARGIN, GRID_ROW_HEIGHT } from './layout'
 import { ExternalLinkWidget } from './ExternalLinkWidget'
+import { StockTimelineWidget } from './StockTimelineWidget'
 
 /** 分时图按需加载: echarts 体积大, 只在真的摆了这块卡片时才拉取 */
 const EChartsIntraday = lazy(() => import('@/components/EChartsIntraday').then(m => ({ default: m.EChartsIntraday })))
@@ -46,6 +47,11 @@ export interface WidgetCtx {
   openStock: (source: DashboardPreviewSource, symbol: string, name?: string, navList?: NavItem[]) => void
   openDimension: (t: DimensionMembersTarget) => void
   openAlert: (ev: AlertEvent, navList?: NavItem[]) => void
+  /** 更新布局项(如多实例 widget 的 p 配置) */
+  patchItem: (id: string, patch: Partial<Pick<DashboardItem, 'p'>>) => void
+  /** 多股分时统一数据(所有 stock-timeline 实例共用一次请求) */
+  timelineCompare?: TimelineCompareResponse
+  timelineCompareLoading?: boolean
 }
 
 export type DashboardPreviewSource = 'gain' | 'loss' | 'amount' | 'active' | 'concept' | 'industry' | 'alert' | 'highest-streak' | 'ladder'
@@ -419,6 +425,16 @@ export const WIDGET_DEFS: WidgetDef[] = [
   {
     id: 'monitor', label: '监控中心', icon: BellRing, minW: 2, minH: 6, defW: 4, defH: 10,
     render: ctx => <MonitorSection ctx={ctx} />,
+  },
+  {
+    id: 'stock-timeline', label: '多股分时', icon: Layers, minW: 4, minH: 6, defW: 6, defH: 9,
+    render: (ctx, item) => sectionCard(
+      <StockTimelineWidget
+        ctx={ctx}
+        item={item}
+        height={Math.max(140, item.h * (GRID_ROW_HEIGHT + GRID_MARGIN) - 12)}
+      />,
+    ),
   },
   {
     id: 'ext-link', label: '外部链接', icon: Link2, minW: 2, minH: 5, defW: 6, defH: 10,

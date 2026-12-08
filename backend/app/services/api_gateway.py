@@ -27,6 +27,7 @@ _RULES: list[tuple[str, str, str]] = [
     ("GET", "/api/kline/instruments/search", "read:market"),
     ("GET", "/api/kline/daily", "read:market"),
     ("POST", "/api/kline/timeshare", "read:market"),
+    ("POST", "/api/kline/timeline-compare", "read:market"),
     ("GET", "/api/kline/minute", "read:market"),
     ("GET", "/api/kline/minute-range", "read:market"),
     ("GET", "/api/intraday/status", "read:market"),
