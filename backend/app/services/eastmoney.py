@@ -65,6 +65,10 @@ _PREDICTION_HEADERS = {
 # 轮询窗口 (北京时间): 开盘前 5 分钟进入, 收盘定版(15:30)后一点退出, 保证 15:00 快照能落盘
 _POLL_OPEN = dt_time(9, 25)
 _POLL_CLOSE = dt_time(15, 35)
+# 午休 (11:30-13:00): A 股休市, 成交额/净流入是当日累计值, 数据冻结。
+# 之前每 3 分钟空拉一轮 (实测午休 ~30 轮), 这里整段跳过 — 11:30 前的最后一轮已覆盖。
+_LUNCH_START = dt_time(11, 30)
+_LUNCH_END = dt_time(13, 0)
 _LOOP_STEP_S = 5.0
 _MAX_REQUESTS_PER_ROUND = 100
 _INDEX_TIMESHARE_PREFIX = "index_timeshare:"
@@ -454,6 +458,8 @@ class EastMoneyService:
             restored = load_day(self._data_dir, cn_today())
             if restored:
                 set_snapshot(restored)
+                # 收盘已落盘: 标为当日完成, 重启后不再白跑一轮重复请求
+                self._state.persisted_day = cn_today().isoformat()
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="eastmoney-poll", daemon=True)
         self._thread.start()
@@ -483,9 +489,22 @@ class EastMoneyService:
             return False
         return _POLL_OPEN <= now.time() <= _POLL_CLOSE
 
+    def _should_run_round(self) -> bool:
+        """本轮是否值得请求: 交易窗口内 + 非午休 + 当日尚未收盘落盘。
+
+        午休数据冻结、收盘落盘后再拉只会重复同一份终值 (实测每天 ~41 轮冗余
+        请求), 这两段直接跳过; 交易时段节奏仍由偏好间隔控制。
+        """
+        if not self._in_window():
+            return False
+        now = cn_now().time()
+        if _LUNCH_START <= now < _LUNCH_END:
+            return False
+        return self._state.persisted_day != cn_today().isoformat()
+
     def _loop(self) -> None:
         while not self._stop.is_set():
-            if self._in_window():
+            if self._should_run_round():
                 try:
                     self._run_round()
                 except Exception as e:  # noqa: BLE001 — 单轮失败不杀死线程

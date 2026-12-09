@@ -272,6 +272,12 @@ def test_builder_ignores_correction_for_historical_as_of(monkeypatch):
 # ── 轮询时段门控: 午休 / 收盘落盘后不发冗余请求 ──────────────────────
 
 def _freeze_eastmoney_now(monkeypatch, hh: int, mm: int, *, trading: bool = True) -> None:
+    from datetime import datetime
+    from datetime import time as dt_time
+
+    from app.market_time import CN_TZ
+
+ theirs
     now = datetime.combine(eastmoney.cn_today(), dt_time(hh, mm), tzinfo=CN_TZ)
     monkeypatch.setattr(eastmoney, "cn_now", lambda: now)
     monkeypatch.setattr(eastmoney.trading_day, "is_trading_day", lambda: trading)
@@ -370,6 +376,7 @@ def test_run_round_task_failure_does_not_block_next_task(monkeypatch, tmp_path):
     assert svc.task_list() == []
 
 
+ theirs
 def test_should_run_round_skips_lunch_resumes_at_1300(monkeypatch):
     """午休 (11:30-13:00) 数据冻结, 整段跳过; 13:00 准点恢复。"""
     svc = eastmoney.EastMoneyService(object())
