@@ -148,12 +148,19 @@ def _build_breadth_block(overview: dict) -> str:
         f"  (封板率 {lim.get('seal_rate',0):.0f}%, 最高连板 {lim.get('max_boards',0)})",
     ]
     if lim.get("tiers"):
-        tiers_str = "、".join(f"{t['boards']}板×{t['count']}" for t in lim["tiers"][:5])
-        lines.append(f"- 连板梯队: {tiers_str}")
+        tier_items = []
+        for t in lim["tiers"][:5]:
+            # 附高标股名(按成交额 top3): AI 只看家数无法判断梯队结构
+            stocks = "、".join(
+                str(s.get("name") or s.get("symbol") or "") for s in (t.get("stocks") or [])[:3]
+            )
+            tier_items.append(f"{t['boards']}板×{t['count']}" + (f"({stocks})" if stocks else ""))
+        lines.append(f"- 连板梯队: {'、'.join(tier_items)}")
     lines.append(f"- 两市成交额: {amount_yi:.0f} 亿元")
     lines.append(
         f"- 均线站位: MA5 {tr.get('above_ma5_pct',0):.0f}% / "
         f"MA20 {tr.get('above_ma20_pct',0):.0f}% / MA60 {tr.get('above_ma60_pct',0):.0f}%"
+        f" (60日新高 {tr.get('new_high',0)} 家 / 新低 {tr.get('new_low',0)} 家)"
     )
     lines.append(
         f"- 量能: 平均换手 {act.get('avg_turnover',0):.2f}%, "
@@ -170,7 +177,9 @@ def _build_sector_block(rank: dict, label: str) -> str:
         if not items:
             return "—"
         return "、".join(
-            f"{it.get('name')}({(it.get('avg_pct') or 0)*100:+.2f}%,领涨:{it.get('leader',{}).get('name','—')})"
+            f"{it.get('name')}({(it.get('avg_pct') or 0)*100:+.2f}%,"
+            f"领涨:{it.get('leader',{}).get('name','—')},"
+            f"成交{(it.get('amount') or 0)/1e8:.0f}亿,{it.get('count',0)}只)"
             for it in items[:5]
         )
     return (
@@ -191,9 +200,124 @@ def _build_emotion_block(overview: dict) -> str:
     return "\n".join(lines)
 
 
+# ================================================================
+# 前一交易日对照 / 指数近期走势(归档复盘反馈的数据缺口)
+# ================================================================
+
+def _prev_trading_date(data_dir, as_of: date) -> date | None:
+    """enriched 分区里早于 as_of 的最近交易日。
+
+    与 auction_benchmark._prev_trading_day「本地日K分区日期 = 已知交易日集合」同口径:
+    枚举分区而不是按自然日回看, 春节长假相邻交易日能隔 10+ 自然日。
+    """
+    from app.tickflow.repository import enriched_dirname
+
+    root = data_dir / enriched_dirname("stock")
+    best: date | None = None
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+    for part in entries:
+        if not part.name.startswith("date="):
+            continue
+        try:
+            day = date.fromisoformat(part.name[5:])
+        except ValueError:
+            continue
+        if day < as_of and (best is None or day > best):
+            best = day
+    return best
+
+
+def _build_prev_day_block(repo, quote_service, depth_service, as_of: date) -> str:
+    """前一交易日对照块(环比)。
+
+    归档复盘里 AI 反复反馈「缺前日成交额/涨停炸板对照/历史情绪」;
+    复用 build_market_overview(as_of=前一交易日) 装配, 口径与当日完全一致。
+    无前日数据(首日复盘)或装配失败 → 空串不占段。
+    """
+    prev = _prev_trading_date(repo.store.data_dir, as_of)
+    if prev is None:
+        return ""
+    try:
+        ov = build_market_overview(repo, quote_service, depth_service, prev)
+    except Exception:
+        # 有 logger.exception 留痕, BLE001 不适用于此 handler
+        logger.exception("prev-day overview build failed for %s", prev)
+        return ""
+    b = ov.get("breadth") or {}
+    lim = ov.get("limit") or {}
+    amt = (ov.get("amount") or {}).get("total") or 0
+    emo = ov.get("emotion") or {}
+    return "\n".join([
+        f"## 前一交易日对照({prev.isoformat()})",
+        f"- 上涨/下跌: {b.get('up', 0)} / {b.get('down', 0)} (上涨占比 {b.get('up_pct', 0):.1f}%)",
+        f"- 涨停/炸板/跌停: {lim.get('limit_up', 0)} / {lim.get('broken', 0)} / {lim.get('limit_down', 0)}"
+        f" (封板率 {lim.get('seal_rate', 0):.0f}%, 最高连板 {lim.get('max_boards', 0)}板)",
+        f"- 两市成交额: {amt / 1e8 if amt else 0:.0f} 亿元",
+        f"- 情绪温度: {emo.get('score', 50)} ({emo.get('label', '—')})",
+    ])
+
+
+def _build_index_history_block(repo, as_of: date) -> str:
+    """核心指数近期走势块 — AI 反馈仅凭当日点位无法谈支撑/压力位。
+
+    直接读 kline_index_daily (与 _index_quotes 同库), 每只指数一行:
+    近10日收盘区间、近60日高低、MA5/MA20。失败 → 空串不占段。
+    """
+    from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
+
+    placeholders = ", ".join("?" for _ in CORE_INDEX_SYMBOLS)
+    try:
+        rows = repo.execute_all(
+            f"""
+            SELECT symbol, date, high, low, close FROM (
+                SELECT symbol, date, high, low, close,
+                       row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
+                FROM kline_index_daily
+                WHERE symbol IN ({placeholders}) AND date <= ?
+            ) WHERE rn <= 60
+            ORDER BY symbol, date DESC
+            """,
+            [*CORE_INDEX_SYMBOLS, as_of],
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+    by_symbol: dict[str, list[tuple]] = {}
+    for symbol, _d, high, low, close in rows:
+        by_symbol.setdefault(symbol, []).append((high, low, close))
+    lines = []
+    for symbol in CORE_INDEX_SYMBOLS:
+        pts = by_symbol.get(symbol)
+        if not pts:
+            continue
+        closes = [p[2] for p in pts if p[2] is not None]
+        if not closes:
+            continue
+        highs = [p[0] for p in pts if p[0] is not None]
+        lows = [p[1] for p in pts if p[1] is not None]
+        window = closes[:10]  # rows 为 date DESC, 首位最新
+        oldest, newest = window[-1], window[0]
+        chg = (newest / oldest - 1) * 100 if oldest else 0
+        ma5 = sum(closes[:5]) / min(5, len(closes))
+        ma20 = sum(closes[:20]) / min(20, len(closes))
+        hi = f"{max(highs):.2f}" if highs else "—"
+        lo = f"{min(lows):.2f}" if lows else "—"
+        lines.append(
+            f"- {CORE_INDEX_NAMES[symbol]}: 近10日 {oldest:.2f} → {newest:.2f} ({chg:+.1f}%); "
+            f"近60日高 {hi} / 低 {lo}; MA5 {ma5:.2f} / MA20 {ma20:.2f}"
+        )
+    if not lines:
+        return ""
+    return "\n".join(["## 指数近期走势(近10个交易日收盘, 含复盘日)", *lines])
+
+
 def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context: str = "",
-                       bench_context: str = "") -> str:
-    """构建用户消息:复盘日期 + 市场数据精简切片 + 龙虎榜(可选) + 盘前风向标(可选) + 新闻 + 关注点。"""
+                       bench_context: str = "", prev_context: str = "",
+                       index_history: str = "") -> str:
+    """构建用户消息:复盘日期 + 市场数据精简切片 + 指数走势(可选) + 前日对照(可选)
+    + 龙虎榜(可选) + 盘前风向标(可选) + 新闻 + 关注点。"""
     as_of = overview.get("as_of") or "今日"
 
     parts: list[str] = [
@@ -201,9 +325,17 @@ def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context
         "",
         "## 主要指数",
         _build_indices_block(overview),
+    ]
+    if index_history:
+        parts.extend(["", index_history])
+    parts.extend([
         "",
         "## 盘面数据",
         _build_breadth_block(overview),
+    ])
+    if prev_context:
+        parts.extend(["", prev_context])
+    parts.extend([
         "",
         "## 市场情绪",
         _build_emotion_block(overview),
@@ -213,7 +345,7 @@ def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context
         "",
         "## 行业板块排名",
         _build_sector_block(overview.get("industry_rank"), "行业"),
-    ]
+    ])
 
     # 龙虎榜资金动向 (fuyao 数据源, 摘要自带数据日期; 无数据源/失败时为空不占段)
     if lhb_context:
@@ -338,7 +470,14 @@ async def recap_market_stream(
         from app.services import auction_benchmark as auction_benchmark_svc
 
         bench_ctx = auction_benchmark_svc.build_recap_context(repo.store.data_dir)
-        user_prompt = _build_user_prompt(overview, news or [], focus, lhb_ctx, bench_ctx)
+
+        # 前日对照 + 指数近期走势: 归档复盘反馈缺前日成交额/涨停环比与支撑压力参照
+        recap_day = date.fromisoformat(as_of_str)
+        prev_ctx = _build_prev_day_block(repo, quote_service, depth_service, recap_day)
+        idx_hist = _build_index_history_block(repo, recap_day)
+        user_prompt = _build_user_prompt(
+            overview, news or [], focus, lhb_ctx, bench_ctx, prev_ctx, idx_hist,
+        )
         got_content = False
         async for delta in stream_ai_text(
             [

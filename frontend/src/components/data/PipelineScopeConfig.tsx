@@ -110,7 +110,7 @@ export function PipelineScopeConfig() {
         </div>
       )}
       <div className="text-[10px] text-muted leading-relaxed pt-1">
-        数据通道基于免费接口,所有档位均可拉取。
+        数据通道基于免费接口,所有档位均可拉取。自选里的标的始终会同步,不受勾选影响。
       </div>
     </div>
   )
