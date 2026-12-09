@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
+from datetime import date
+ theirs
 from urllib.parse import urlsplit
 
 import httpx
@@ -103,6 +105,7 @@ def test_fetch_index_trends_failure_returns_none(monkeypatch):
     assert eastmoney.fetch_index_trends("1.000001", cn_today()) is None
 
 
+ theirs
 def test_fetch_amount_curve_sums_three_indices_and_prev_same_time(monkeypatch):
     """东财默认沪深京 = 上证 + 深证 + 北证50; 昨同刻同源。"""
     today = cn_today().isoformat()
