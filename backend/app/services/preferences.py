@@ -525,9 +525,22 @@ def get_pipeline_pull_a_share() -> bool:
     return load().get("pipeline_pull_a_share", True)
 
 
+ETF_SCOPES = ("all", "watchlist_national", "none")
+
+
+def get_pipeline_etf_scope() -> str:
+    """ETF 拉取范围: all(全部) / watchlist_national(自选+国家队) / none(不更新)。
+    兼容旧布尔值: True→all, False→none。默认 none。
+    """
+    raw = load().get("pipeline_pull_etf", "none")
+    if isinstance(raw, bool):
+        return "all" if raw else "none"
+    return raw if raw in ETF_SCOPES else "none"
+
+
 def get_pipeline_pull_etf() -> bool:
-    """是否拉取 ETF 日K。默认 False(标的多,首次较慢)。"""
-    return load().get("pipeline_pull_etf", False)
+    """是否启用 ETF 日K同步 (供完整性检查等只关心开/关的调用方)。"""
+    return get_pipeline_etf_scope() != "none"
 
 
 def get_pipeline_pull_index() -> bool:
@@ -705,17 +718,23 @@ def get_pipeline_pull_types() -> dict:
     """返回三个拉取开关的当前值。"""
     return {
         "pipeline_pull_a_share": get_pipeline_pull_a_share(),
-        "pipeline_pull_etf": get_pipeline_pull_etf(),
+        "pipeline_pull_etf": get_pipeline_etf_scope(),
         "pipeline_pull_index": get_pipeline_pull_index(),
     }
 
 
 def set_pipeline_pull_types(cfg: dict) -> dict:
-    """批量保存拉取开关。只接受白名单内的布尔字段。"""
-    updates = {
-        k: bool(v) for k, v in cfg.items()
-        if k in _PIPELINE_PULL_KEYS and v is not None
-    }
+    """批量保存拉取开关。ETF 接受 all/watchlist_national/none, 兼容旧布尔值。"""
+    updates: dict = {}
+    for key, value in cfg.items():
+        if key not in _PIPELINE_PULL_KEYS or value is None:
+            continue
+        if key == "pipeline_pull_etf":
+            updates[key] = (
+                value if value in ETF_SCOPES else "none"
+            ) if isinstance(value, str) else ("all" if value else "none")
+        else:
+            updates[key] = bool(value)
     save(updates)
     return get_pipeline_pull_types()
 

@@ -2564,7 +2564,8 @@ export interface Preferences {
   realtime_pull_stock?: boolean
   realtime_pull_etf?: boolean
   pipeline_pull_a_share: boolean
-  pipeline_pull_etf: boolean
+  /** ETF 拉取范围: all(全部) / watchlist_national(自选+国家队) / none(不更新) */
+  pipeline_pull_etf: 'all' | 'watchlist_national' | 'none'
   pipeline_pull_index: boolean
   pipeline_regime_enabled: boolean
   regime_batch_days: number
@@ -3382,7 +3383,7 @@ export const api = {
   updatePipelinePullTypes: (cfg: Partial<Pick<Preferences, 'pipeline_pull_a_share' | 'pipeline_pull_etf' | 'pipeline_pull_index'>>) =>
     request<{
       pipeline_pull_a_share: boolean
-      pipeline_pull_etf: boolean
+      pipeline_pull_etf: Preferences['pipeline_pull_etf']
       pipeline_pull_index: boolean
     }>('/api/settings/preferences/pipeline-pull-types', {
       method: 'PUT',
