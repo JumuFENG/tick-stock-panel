@@ -9,7 +9,7 @@ import type { ReactNode } from 'react'
 import { lazy, Suspense, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { ArrowUpRight, BarChart3, BellRing, Flame, Gauge, Layers, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
+import { BarChart3, BellRing, Flame, Gauge, Layers, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
 import { api, type AlertEvent, type OverviewMarket, type TimelineCompareResponse } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { fmtBigNum, priceColorClass } from '@/lib/format'
@@ -174,6 +174,18 @@ function IndexIntradayWidget({ ctx, height }: { ctx: WidgetCtx; height: number }
 }
 
 /** 成交额卡片副行: 均额 + 较昨日同一时刻的增量 (昨日同时刻没采到就不显示第二行) */
+function AmountDelta({ amount }: { amount: OverviewMarket['amount'] }) {
+  const prev = amount.prev_same_time
+  if (prev == null || prev <= 0) return null
+  const delta = amount.total - prev
+  const pct = (delta / prev) * 100
+  return (
+    <span className={delta >= 0 ? 'ml-1 text-[10px] font-normal text-bull' : 'ml-1 text-[10px] font-normal text-bear'}>
+      {delta >= 0 ? '+' : '-'}{fmtBigNum(Math.abs(delta))} ({pct >= 0 ? '+' : ''}{pct.toFixed(1)}%)
+    </span>
+  )
+}
+
 function AmountKpiSub({ amount }: { amount: OverviewMarket['amount'] }) {
   const prev = amount.prev_same_time
   if (prev == null || prev <= 0) return <>均额 {fmtBigNum(amount.avg)}</>

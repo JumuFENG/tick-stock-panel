@@ -288,7 +288,6 @@ export function Screener() {
   const resultPollInterval = pollingInterval(
     inTradingSession ? 6_000 : 60_000,
     prefs?.realtime_quotes_enabled === true && streamStatus === 'connected',
-    true,
   )
   const summaryQuery = useQuery({
     queryKey: QK.screenerSummaryForDate(asOf, pendingRun?.taskId),
