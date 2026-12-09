@@ -147,6 +147,7 @@ def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
             "symbol": symbol,
             "name": r.get("name") or CORE_INDEX_NAMES[symbol],
             "last_price": _finite(r.get("last_price") if r.get("last_price") is not None else r.get("close")),
+            "prev_close": _finite(r.get("prev_close")),
             "change_pct": _finite(r.get("change_pct")),
             "change_amount": _finite(r.get("change_amount")),
         })

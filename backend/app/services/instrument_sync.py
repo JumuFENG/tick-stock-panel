@@ -97,7 +97,7 @@ def sync_instruments(data_dir: Path) -> int:
     if not all_rows:
         return 0
 
-    df = pl.DataFrame(all_rows)
+    df = _with_existing_instruments(pl.DataFrame(all_rows), data_dir)
     df = _preserve_instrument_fields(df, data_dir)
     df = df.with_columns(pl.lit(cn_today()).alias("as_of"))
 
@@ -107,6 +107,35 @@ def sync_instruments(data_dir: Path) -> int:
 
     logger.info("instruments synced: %d rows → %s", df.height, out)
     return df.height
+
+
+def _with_existing_instruments(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
+    """并上有历史维表但本次未返回的标的, 标的缺名称时保留其行。
+
+    某个交易所一次失败 (实测 TickFlow 的 SZ 返回 503) 会让该所全部标的从维表
+    消失 —— 它们从此在自选/筛选里只剩代码没有名称, 直到下次全量同步成功。
+    保留旧行不是"伪造": 标的元数据 (代码/名称/股本) 除退市外不随交易日变化,
+    新上市标的由本次成功的交易所带入。置 as_of 为当日, 下次仍会正常重拉。
+    """
+    path = data_dir / "instruments" / "instruments.parquet"
+    if not path.exists():
+        return df
+    try:
+        existing = pl.read_parquet(path)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("instruments 历史维表读取失败, 无法保留未返回的标的: %s", e)
+        return df
+    if "symbol" not in existing.columns or "symbol" not in df.columns:
+        return df
+    keep = [c for c in df.columns if c in existing.columns]
+    missing = existing.select(keep).join(df.select("symbol"), on="symbol", how="anti")
+    if missing.is_empty():
+        return df
+    logger.warning(
+        "instruments 本次未覆盖 %d 只标的, 沿用历史维表行 (含之前补全的名称)",
+        missing.height,
+    )
+    return pl.concat([df, missing.select(df.columns)], how="vertical_relaxed")
 
 
 # 股本与静态交易规则字段: 部分行情源的标的维表只有代码/名称/市场/类型。

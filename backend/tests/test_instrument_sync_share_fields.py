@@ -150,6 +150,25 @@ def test_daily_price_limits_are_not_inherited_from_old_metadata(tmp_path, monkey
     assert row["limit_down"] is None
 
 
+def test_missing_exchange_keeps_historical_rows(tmp_path, monkeypatch) -> None:
+    """某交易所整体缺失 (实测 TickFlow 的 SZ 返回 503) 时保留旧行。
+
+    整表覆盖会让该所全部标的从维表消失, 自选/筛选从此只剩代码没有名称;
+    旧行的名称/股本不能被一次失败抹掉。
+    """
+    _write_existing(tmp_path)
+    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: _provider_rows("600000.SH"))
+
+    assert isync.sync_instruments(tmp_path) == 2
+
+    df = pl.read_parquet(tmp_path / "instruments/instruments.parquet")
+    by_symbol = {r["symbol"]: r for r in df.to_dicts()}
+    assert by_symbol["000001.SZ"]["name"] == "平安银行"
+    assert by_symbol["000001.SZ"]["float_shares"] == pytest.approx(1.9e10)
+    # 本次成功返回的交易所仍以 provider 为准
+    assert by_symbol["600000.SH"]["name"] == "600000.SH"
+
+
 @pytest.mark.parametrize(("mode", "current_limits"), [("none", False), ("free", False), ("api_key", True)])
 def test_only_paid_metadata_can_supply_todays_price_limits(tmp_path, monkeypatch, mode, current_limits):
     from types import SimpleNamespace

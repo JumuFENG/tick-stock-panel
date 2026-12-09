@@ -197,3 +197,20 @@ def test_latest_day_falls_back_to_local_index_daily(monkeypatch):
     monkeypatch.setattr(timeshare, "cn_today", lambda: today)
     monkeypatch.setattr(timeshare.trading_day, "is_trading_day", lambda now=None: False)
     assert timeshare.latest_day(_Repo()) == date(2026, 11, 13)
+
+
+def test_partition_with_stale_schema_is_still_readable(repo, tmp_path):
+    """多版本先后写过的分区: schema 不一致时读取仍要成功, 不能静默返回空。"""
+    import polars as pl
+
+    part = repo.store.data_dir / timeshare.TIMESHARE_DIR / "date=2026-11-13" / "part.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": ["600519.SH"], "datetime": [datetime(2026, 11, 13, 9, 31)],
+        "close": [10.0], "volume": [1.0], "amount": [1.0], "avg_price": [10.0],
+        "legacy_extra": ["old"],
+    }).write_parquet(part)
+
+    out = timeshare.read_day(repo, date(2026, 11, 13), ["600519.SH"])
+    assert out.height == 1
+    assert out["close"].to_list() == [10.0]

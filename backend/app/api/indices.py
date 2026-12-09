@@ -38,6 +38,23 @@ def _index_info(repo, symbol: str) -> dict:
 
 
 
+def _prev_close(repo, symbol: str, day: date) -> float | None:
+    """day 之前最近一根指数日K的收盘价 (分时的昨收参考线)。
+
+    刻意不用实时指数行情的 prev_close: 周末/盘前它指的是「上一个交易日」,
+    而分时图那时画的是最近交易日, 两者不同源会画错参考线。
+    """
+    try:
+        df = repo.get_index_daily(symbol, day - timedelta(days=30), day - timedelta(days=1), columns=["date", "close"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("指数昨收读取失败 %s: %s", symbol, e)
+        return None
+    if df.is_empty() or "close" not in df.columns:
+        return None
+    value = df.sort("date")["close"][-1]
+    return float(value) if value is not None else None
+
+
 @router.get("/daily")
 def get_index_daily(
     request: Request,
@@ -137,6 +154,8 @@ def get_index_minute(
         "date": str(day),
         "rows": add_ohlc_from_close(df).to_dicts(),
         "source": "live" if not df.is_empty() else "none",
+        # 昨收: 分时图参考线用. 取本地指数日K里 day 之前最近一根收盘价.
+        "prev_close": _prev_close(repo, symbol, day),
     }
 
 

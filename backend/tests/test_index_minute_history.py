@@ -52,7 +52,8 @@ def test_historical_date_uses_index_minute_route(context):
     assert result["source"] == "live"
     assert result["name"] == "上证指数"
     assert len(result["rows"]) == 1
-    request.app.state.repo.get_index_daily.assert_not_called()
+    # 唯一一次日K读取是昨收线, 不会把历史日回退到别的交易日
+    assert request.app.state.repo.get_index_daily.call_args.kwargs == {"columns": ["date", "close"]}
 
 
 @pytest.mark.parametrize("today", [date(2026, 9, 13), date(2026, 10, 1)])
@@ -62,7 +63,9 @@ def test_default_on_holiday_uses_latest_index_daily(context, monkeypatch, today)
     result = indices.get_index_minute(request, symbol="000001.SH", trade_date=None)
     assert result["date"] == "2026-09-11"
     assert fetch.call_args.args[1] == date(2026, 9, 11)
-    assert request.app.state.repo.get_index_daily.call_args.kwargs == {"columns": ["date"]}
+    # 首个调用是交易日回退 (只取 date), 随后才是昨收线
+    assert request.app.state.repo.get_index_daily.call_args_list[0].kwargs == {"columns": ["date"]}
+    assert request.app.state.repo.get_index_daily.call_args_list[-1].kwargs == {"columns": ["date", "close"]}
 
 
 @pytest.mark.parametrize("trading", [True, None])
@@ -72,7 +75,10 @@ def test_default_trading_or_unknown_day_keeps_today(context, monkeypatch, tradin
     monkeypatch.setattr(indices.trading_day, "is_trading_day", lambda: trading)
     indices.get_index_minute(request, symbol="000001.SH", trade_date=None)
     assert fetch.call_args.args[1] == date(2026, 9, 14)
-    request.app.state.repo.get_index_daily.assert_not_called()
+    # 不指定日期且今天就是交易日 → 无回退查询, 只有一次昨收查询
+    assert [c.kwargs for c in request.app.state.repo.get_index_daily.call_args_list] == [
+        {"columns": ["date", "close"]},
+    ]
 
 
 def test_default_without_daily_history_keeps_today(context):
@@ -90,7 +96,8 @@ def test_explicit_empty_date_is_not_replaced(context):
     assert result["rows"] == []
     assert result["source"] == "none"
     assert result["date"] == "2026-09-13"
-    request.app.state.repo.get_index_daily.assert_not_called()
+    # 显式日期不回退到别的交易日; 只读昨收线
+    assert request.app.state.repo.get_index_daily.call_args.kwargs == {"columns": ["date", "close"]}
 
 
 def test_future_date_does_not_fetch(context):

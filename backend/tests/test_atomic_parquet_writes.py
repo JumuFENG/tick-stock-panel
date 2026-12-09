@@ -155,8 +155,9 @@ def test_sync_instruments_interrupted_keeps_existing_table(tmp_path: Path, crash
     assert_frame_equal(pl.read_parquet(target), old)
 
     crash.armed = False
-    assert instrument_sync.sync_instruments(tmp_path) == 1
-    assert pl.read_parquet(target)["symbol"].to_list() == ["600036.SH"]
+    # 本次只返回 1 只: 旧表其余 2 只 (本次未返回) 沿用旧行, 不被一次同步抹掉
+    assert instrument_sync.sync_instruments(tmp_path) == 3
+    assert pl.read_parquet(target)["symbol"].to_list() == ["600036.SH", "600000.SH", "000001.SZ"]
     assert _no_tmp_left(target)
 
 
