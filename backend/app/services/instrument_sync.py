@@ -97,9 +97,10 @@ def sync_instruments(data_dir: Path) -> int:
     if not all_rows:
         return 0
 
-    df = _with_existing_instruments(pl.DataFrame(all_rows), data_dir)
+    # as_of 先盖章再并历史行: 本次没返回的标的保留原 as_of, 才看得出它已过期。
+    df = pl.DataFrame(all_rows).with_columns(pl.lit(cn_today()).alias("as_of"))
+    df = _with_existing_instruments(df, data_dir)
     df = _preserve_instrument_fields(df, data_dir)
-    df = df.with_columns(pl.lit(cn_today()).alias("as_of"))
 
     out = data_dir / "instruments" / "instruments.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -115,7 +116,8 @@ def _with_existing_instruments(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame
     某个交易所一次失败 (实测 TickFlow 的 SZ 返回 503) 会让该所全部标的从维表
     消失 —— 它们从此在自选/筛选里只剩代码没有名称, 直到下次全量同步成功。
     保留旧行不是"伪造": 标的元数据 (代码/名称/股本) 除退市外不随交易日变化,
-    新上市标的由本次成功的交易所带入。置 as_of 为当日, 下次仍会正常重拉。
+    新上市标的由本次成功的交易所带入。保留行沿用旧 as_of 和旧涨跌停价, 不冒充
+    今日数据 —— 涨跌停价随交易日变化, 拿旧值当今日权威价会让涨跌停判断出错。
     """
     path = data_dir / "instruments" / "instruments.parquet"
     if not path.exists():
@@ -131,11 +133,19 @@ def _with_existing_instruments(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame
     missing = existing.select(keep).join(df.select("symbol"), on="symbol", how="anti")
     if missing.is_empty():
         return df
+    # 历史维表可能缺本次新增的列 (schema 演进). 直接 select(df.columns) 会抛
+    # ColumnNotFoundError, 整次同步白跑 —— 按当前 schema 补 null 再拼。
+    missing = missing.with_columns(
+        [pl.lit(None, dtype=df.schema[c]).alias(c) for c in df.columns if c not in missing.columns]
+    ).select(df.columns)
+    for col in ("limit_up", "limit_down"):
+        if col in missing.columns:
+            missing = missing.with_columns(pl.lit(None, dtype=missing.schema[col]).alias(col))
     logger.warning(
         "instruments 本次未覆盖 %d 只标的, 沿用历史维表行 (含之前补全的名称)",
         missing.height,
     )
-    return pl.concat([df, missing.select(df.columns)], how="vertical_relaxed")
+    return pl.concat([df, missing], how="vertical_relaxed")
 
 
 # 股本与静态交易规则字段: 部分行情源的标的维表只有代码/名称/市场/类型。

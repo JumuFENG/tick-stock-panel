@@ -20,6 +20,7 @@ _fetch_minute_single = indices.kline_sync.fetch_minute_single
 @pytest.fixture
 def context(monkeypatch):
     indices._index_minute_cache.clear()
+    indices._PREV_CLOSE_CACHE.clear()
     monkeypatch.setattr(indices, "cn_today", lambda: date(2026, 9, 13))
     monkeypatch.setattr(indices.trading_day, "is_trading_day", lambda: False)
     monkeypatch.setattr(indices.preferences, "get_minute_data_provider", lambda: "custom_a")
@@ -39,6 +40,7 @@ def context(monkeypatch):
     request = SimpleNamespace(app=SimpleNamespace(state=state))
     yield request, fetch
     indices._index_minute_cache.clear()
+    indices._PREV_CLOSE_CACHE.clear()
 
 
 def test_historical_date_uses_index_minute_route(context):
@@ -53,7 +55,8 @@ def test_historical_date_uses_index_minute_route(context):
     assert result["name"] == "上证指数"
     assert len(result["rows"]) == 1
     # 唯一一次日K读取是昨收线, 不会把历史日回退到别的交易日
-    assert request.app.state.repo.get_index_daily.call_args.kwargs == {"columns": ["date", "close"]}
+    assert request.app.state.repo.get_daily_asset.call_args.args[:2] == ("index", "000001.SH")
+    assert request.app.state.repo.get_daily_asset.call_args.kwargs == {"columns": ["date", "close"]}
 
 
 @pytest.mark.parametrize("today", [date(2026, 9, 13), date(2026, 10, 1)])
@@ -63,9 +66,9 @@ def test_default_on_holiday_uses_latest_index_daily(context, monkeypatch, today)
     result = indices.get_index_minute(request, symbol="000001.SH", trade_date=None)
     assert result["date"] == "2026-09-11"
     assert fetch.call_args.args[1] == date(2026, 9, 11)
-    # 首个调用是交易日回退 (只取 date), 随后才是昨收线
-    assert request.app.state.repo.get_index_daily.call_args_list[0].kwargs == {"columns": ["date"]}
-    assert request.app.state.repo.get_index_daily.call_args_list[-1].kwargs == {"columns": ["date", "close"]}
+    # 交易日回退只取 date (get_index_daily), 昨收线另走 get_daily_asset
+    assert request.app.state.repo.get_index_daily.call_args.kwargs == {"columns": ["date"]}
+    assert request.app.state.repo.get_daily_asset.call_args.kwargs == {"columns": ["date", "close"]}
 
 
 @pytest.mark.parametrize("trading", [True, None])
@@ -76,9 +79,8 @@ def test_default_trading_or_unknown_day_keeps_today(context, monkeypatch, tradin
     indices.get_index_minute(request, symbol="000001.SH", trade_date=None)
     assert fetch.call_args.args[1] == date(2026, 9, 14)
     # 不指定日期且今天就是交易日 → 无回退查询, 只有一次昨收查询
-    assert [c.kwargs for c in request.app.state.repo.get_index_daily.call_args_list] == [
-        {"columns": ["date", "close"]},
-    ]
+    request.app.state.repo.get_index_daily.assert_not_called()
+    assert request.app.state.repo.get_daily_asset.call_count == 1
 
 
 def test_default_without_daily_history_keeps_today(context):
@@ -97,7 +99,7 @@ def test_explicit_empty_date_is_not_replaced(context):
     assert result["source"] == "none"
     assert result["date"] == "2026-09-13"
     # 显式日期不回退到别的交易日; 只读昨收线
-    assert request.app.state.repo.get_index_daily.call_args.kwargs == {"columns": ["date", "close"]}
+    assert request.app.state.repo.get_daily_asset.call_args.kwargs == {"columns": ["date", "close"]}
 
 
 def test_future_date_does_not_fetch(context):

@@ -1,7 +1,6 @@
 """指数 API (核心四只固定清单, 浏览/搜索全量指数已下线; 仅保留详情读数与同步)。"""
 from __future__ import annotations
 
-import logging
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -15,8 +14,6 @@ from app.indicators.pipeline import compute_enriched
 from app.market_time import cn_today
 from app.services import index_sync, kline_sync, preferences, timeshare, trading_day  # noqa: F401
 from app.services.timeshare import add_ohlc_from_close
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/index", tags=["index"])
 
@@ -38,21 +35,30 @@ def _index_info(repo, symbol: str) -> dict:
 
 
 
+# 分时图 10s 轮询每次都问昨收, 而 (symbol, day) 的前收盘当日不变 → 进程内缓存。
+_PREV_CLOSE_CACHE: dict[tuple[str, str], float] = {}
+
+
 def _prev_close(repo, symbol: str, day: date) -> float | None:
     """day 之前最近一根指数日K的收盘价 (分时的昨收参考线)。
 
     刻意不用实时指数行情的 prev_close: 周末/盘前它指的是「上一个交易日」,
     而分时图那时画的是最近交易日, 两者不同源会画错参考线。
+    复用 _get_previous_closes: 日K完整性异常时它静默返回 None, 不该按 WARN 刷屏。
     """
-    try:
-        df = repo.get_index_daily(symbol, day - timedelta(days=30), day - timedelta(days=1), columns=["date", "close"])
-    except Exception as e:  # noqa: BLE001
-        logger.warning("指数昨收读取失败 %s: %s", symbol, e)
-        return None
-    if df.is_empty() or "close" not in df.columns:
-        return None
-    value = df.sort("date")["close"][-1]
-    return float(value) if value is not None else None
+    key = (symbol, day.isoformat())
+    cached = _PREV_CLOSE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from app.api.kline import _get_previous_closes
+
+    value = _get_previous_closes(repo, symbol, [day], "index").get(day)
+    if value is None:
+        return None  # 不缓存失败: 日K补齐后下一次轮询就能画上参考线
+    if len(_PREV_CLOSE_CACHE) > 256:
+        _PREV_CLOSE_CACHE.clear()
+    _PREV_CLOSE_CACHE[key] = value
+    return value
 
 
 @router.get("/daily")

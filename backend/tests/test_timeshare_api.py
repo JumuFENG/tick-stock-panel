@@ -76,8 +76,10 @@ def test_timeshare_endpoint_requires_symbols_and_rejects_over_limit():
 @pytest.fixture(autouse=True)
 def _clear_index_cache():
     indices._index_minute_cache.clear()
+    indices._PREV_CLOSE_CACHE.clear()
     yield
     indices._index_minute_cache.clear()
+    indices._PREV_CLOSE_CACHE.clear()
 
 
 def _index_request() -> SimpleNamespace:
@@ -105,7 +107,7 @@ def test_index_minute_returns_prev_close_from_daily():
     (周末/盘前它指的是另一个交易日)。"""
     today = date(2026, 11, 13)
     request = _index_request()
-    request.app.state.repo.get_index_daily.return_value = pl.DataFrame({
+    request.app.state.repo.get_daily_asset.return_value = pl.DataFrame({
         "date": [date(2026, 11, 11), date(2026, 11, 12)], "close": [10.0, 11.0],
     })
     with patch.object(indices, "cn_today", return_value=today), \
@@ -113,13 +115,13 @@ def test_index_minute_returns_prev_close_from_daily():
          patch.object(indices.timeshare, "ensure_day", return_value=_ts_df()):
         result = indices.get_index_minute(request, symbol="000001.SH", trade_date=today)
     assert result["prev_close"] == 11.0
-    assert request.app.state.repo.get_index_daily.call_args.args[1:] == (date(2026, 10, 14), date(2026, 11, 12))
+    assert request.app.state.repo.get_daily_asset.call_args.args[:2] == ("index", "000001.SH")
 
 
 def test_index_minute_prev_close_none_without_daily():
     today = date(2026, 11, 13)
     request = _index_request()
-    request.app.state.repo.get_index_daily.return_value = pl.DataFrame()
+    request.app.state.repo.get_daily_asset.return_value = pl.DataFrame()
     with patch.object(indices, "cn_today", return_value=today), \
          patch.object(indices.timeshare, "resolve_provider", return_value=(object(), None)), \
          patch.object(indices.timeshare, "ensure_day", return_value=_ts_df()):

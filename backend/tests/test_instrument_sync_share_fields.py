@@ -7,6 +7,7 @@ enriched 的 turnover_rate 随之全空, 依赖换手率与流通市值的策略
 """
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -167,6 +168,37 @@ def test_missing_exchange_keeps_historical_rows(tmp_path, monkeypatch) -> None:
     assert by_symbol["000001.SZ"]["float_shares"] == pytest.approx(1.9e10)
     # 本次成功返回的交易所仍以 provider 为准
     assert by_symbol["600000.SH"]["name"] == "600000.SH"
+
+
+def test_preserved_rows_keep_old_as_of_and_drop_stale_limits(tmp_path, monkeypatch):
+    """保留行不是今日数据: as_of 沿用旧值, 涨跌停价必须清空 (随交易日变化)。"""
+    _write_existing(tmp_path)
+    path = tmp_path / "instruments" / "instruments.parquet"
+    pl.read_parquet(path).with_columns(
+        pl.lit(date(2026, 11, 14)).alias("as_of"),
+    ).write_parquet(path)
+    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: _provider_rows("600000.SH"))
+
+    isync.sync_instruments(tmp_path)
+
+    row = pl.read_parquet(path).filter(pl.col("symbol") == "000001.SZ").row(0, named=True)
+    assert row["as_of"] == date(2026, 11, 14)
+    assert row["limit_up"] is None
+    assert row["limit_down"] is None
+
+
+def test_provider_extra_column_does_not_break_merge(tmp_path, monkeypatch):
+    """provider 新增列而历史维表没有: 保留行补 null, 不能整次同步崩溃。"""
+    _write_existing(tmp_path)
+    rows = _provider_rows("600000.SH")
+    rows[0]["new_field"] = "x"
+    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: rows)
+
+    assert isync.sync_instruments(tmp_path) == 2
+
+    df = pl.read_parquet(tmp_path / "instruments" / "instruments.parquet")
+    assert "new_field" in df.columns
+    assert df.filter(pl.col("symbol") == "000001.SZ")["new_field"][0] is None
 
 
 @pytest.mark.parametrize(("mode", "current_limits"), [("none", False), ("free", False), ("api_key", True)])

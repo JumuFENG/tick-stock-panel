@@ -70,9 +70,8 @@ const CAP_ICON: Record<string, React.ComponentType<{ className?: string }>> = {
   financial: Landmark,
 }
 
-/** TickFlow 档位要求文本: none → 全档位, 其余 → starter+ 形式, null → 不提供 */
-function tierReqText(tier: string | null): string {
-  if (tier == null) return '不提供'
+/** TickFlow 档位要求文本: none → 全档位, 其余 → starter+ 形式 (null 由调用方先判为"仅插件") */
+function tierReqText(tier: string): string {
   return tier === 'none' ? '全档位' : `${tier}+`
 }
 
@@ -688,7 +687,7 @@ function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
           ? `正在提供「${cap.label}」${paid ? ' · 积分计费' : ''}`
           : unsupported
             ? `TickFlow 不提供「${cap.label}」, 仅插件提供`
-            : locked
+            : locked && cap.tf_tier
               ? `TickFlow 需 ${tierReqText(cap.tf_tier)} · 当前档位未解锁`
               : `已适配「${cap.label}」${paid ? ' · 积分计费' : ''}`
         return (

@@ -96,13 +96,28 @@ def test_today_fetches_persists_and_refetches_until_close(repo):
 
 
 def test_complete_local_day_does_not_refetch(repo):
-    """收盘后本地已走到 15:00 的标的: 不再打上游、不再重写分区 (分时图盘后仍会轮询)。"""
+    """定版后本地已走到 15:00 的标的: 不再打上游、不再重写分区 (分时图盘后仍会轮询)。"""
     today = date(2026, 11, 13)
     timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 15:00", 11.0)]))
     with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "cn_today", return_value=today), \
+         patch.object(timeshare, "cn_now", return_value=datetime(2026, 11, 13, 15, 30)), \
          patch.object(timeshare, "_fetch") as fetch:
         out = timeshare.ensure_day(repo, today, ["600519.SH"])
     fetch.assert_not_called()
+    assert out.height == 2
+
+
+def test_close_bar_before_1530_still_refetches(repo):
+    """15:00 根 ≠ 定版: 盘后固定价交易到 15:30, 其间量/额还会变, 不能停拉。"""
+    today = date(2026, 11, 13)
+    timeshare.persist(repo, _df("600519.SH", [("2026-11-13 09:31", 10.0), ("2026-11-13 15:00", 11.0)]))
+    with patch.object(timeshare, "latest_day", return_value=today), \
+         patch.object(timeshare, "cn_today", return_value=today), \
+         patch.object(timeshare, "cn_now", return_value=datetime(2026, 11, 13, 15, 10)), \
+         patch.object(timeshare, "_fetch", return_value=pl.DataFrame()) as fetch:
+        out = timeshare.ensure_day(repo, today, ["600519.SH"])
+    fetch.assert_called_once_with(["600519.SH"], "stock")
     assert out.height == 2
 
 
@@ -199,11 +214,15 @@ def test_latest_day_falls_back_to_local_index_daily(monkeypatch):
     assert timeshare.latest_day(_Repo()) == date(2026, 11, 13)
 
 
-def test_partition_with_stale_schema_is_still_readable(repo, tmp_path):
-    """多版本先后写过的分区: schema 不一致时读取仍要成功, 不能静默返回空。"""
-    import polars as pl
+def test_partition_with_stale_schema_is_still_readable(tmp_path):
+    """多版本先后写过的分区: schema 不一致时读取仍要成功, 不能静默返回空。
 
-    part = repo.store.data_dir / timeshare.TIMESHARE_DIR / "date=2026-11-13" / "part.parquet"
+    用真实 KlineRepository 而非假实现 —— 回归的正是它的多版本容错读取路径。
+    """
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    repo = KlineRepository(DataStore(tmp_path))
+    part = tmp_path / timeshare.TIMESHARE_DIR / "date=2026-11-13" / "part.parquet"
     part.parent.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({
         "symbol": ["600519.SH"], "datetime": [datetime(2026, 11, 13, 9, 31)],

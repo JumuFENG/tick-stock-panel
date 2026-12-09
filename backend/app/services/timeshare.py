@@ -19,10 +19,11 @@ from __future__ import annotations
 import logging
 import threading
 from datetime import date, datetime, timedelta
+from datetime import time as dt_time
 
 import polars as pl
 
-from app.market_time import CN_TZ, cn_today, in_continuous_session
+from app.market_time import CN_TZ, cn_now, cn_today, in_continuous_session
 from app.services import trading_day
 
 logger = logging.getLogger(__name__)
@@ -31,10 +32,13 @@ logger = logging.getLogger(__name__)
 TIMESHARE_DIR = "kline_timeshare"
 # 连续竞价最后一分钟: 当日 15:00 之前落盘的分区都是「尚未走完」的当日快照
 _CLOSE_MINUTE = (15, 0)
+# 真正定版: 15:00 收盘后仍可按收盘价成交 (盘后固定价) 至 15:30, 期间量/额还会变。
+_CLOSE_SETTLED = dt_time(15, 30)
 # provider 明确返回空时的负缓存, 避免分时图轮询把上游打穿 (pylone 无批量以外的节流)
 _EMPTY_TTL_S = 60.0
 _EMPTY_SEEN: dict[tuple[str, str, str], float] = {}
-# 分时分区写入串行化 (见 persist)
+# 分时分区写入串行化 (见 persist)。只锁本进程线程: 当前 dev.sh 与 Dockerfile 都是
+# 单 worker; 若改成 --workers >1 或起多实例, 需换文件锁才能防跨进程覆盖。
 _PERSIST_LOCK = threading.Lock()
 
 
@@ -103,9 +107,16 @@ def read_day(repo, day: date, symbols: list[str]) -> pl.DataFrame:
     return repo.get_timeshare_batch(day, symbols)
 
 
-def _complete_symbols(df: pl.DataFrame) -> set[str]:
-    """本地已走到收盘那根 (15:00) 的标的。只看数据, 不看日历 —— 调用方已确认是最近交易日。"""
+def _complete_symbols(df: pl.DataFrame, day: date) -> set[str]:
+    """本地已走到收盘那根 (15:00) 且已定版的标的。
+
+    15:00 根出现不等于定版: 盘后固定价交易到 15:30, 其间量/额仍会更新, 此时
+    停拉会把半日量当成全天量。只有「当天 + 已过 15:30」才认收盘根; 历史日期
+    (休市回退到的前一交易日) 早已定版, 不受钟点影响。
+    """
     if df.is_empty() or "datetime" not in df.columns or "symbol" not in df.columns:
+        return set()
+    if day == cn_today() and cn_now().time() < _CLOSE_SETTLED:
         return set()
     last = df.group_by("symbol").agg(pl.col("datetime").max().alias("last"))
     return {
@@ -181,7 +192,7 @@ def ensure_day(repo, day: date, symbols: list[str], *, asset_type: str = "stock"
     # 收盘后已定版的标的不再重拉重写 —— 分时图在收盘后仍会被轮询, 上游不再变化,
     # 每轮重写分区是纯浪费且放大并发写风险。逐标的判定: 同一次请求里可能既有
     # 走完 15:00 的, 也有盘中看过但缺尾的 (后者才需要补)。
-    done = _complete_symbols(local)
+    done = _complete_symbols(local, day)
     pending = [s for s in symbols if s not in done and not _recently_empty(day, s)]
     if not pending:
         return local

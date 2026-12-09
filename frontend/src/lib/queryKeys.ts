@@ -171,8 +171,8 @@ export const QK = {
                              ['timeshare', date, [...symbols].sort().join(',')] as const,
   indexDaily:           (symbol: string, start: string, end: string) =>
                              ['index-daily', symbol, start, end] as const,
-  indexMinute:          (symbol: string, date: string) =>
-                             ['index-minute', symbol, date] as const,
+  indexMinute:          (symbol: string, date?: string) =>
+                             ['index-minute', symbol, date ?? ''] as const,
 
   // Schema
   extDataSchemaAll:     ['ext-data-schema-all'] as const,
