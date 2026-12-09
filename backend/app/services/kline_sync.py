@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import polars as pl
+from tivelo_data.legacy.normalizer import normalize_ohlc_rounding
 
 from app.data_providers.base import AssetType, ProviderRequestError
 from app.data_providers.capability_set import Cap, CapabilitySet
@@ -125,6 +126,8 @@ def _normalize_daily(df_in, default_symbol: str | None = None) -> pl.DataFrame:
     for col in ("volume", "amount"):
         if col in df.columns:
             df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
+
+    df = normalize_ohlc_rounding(df)
 
     # 过滤停牌日 (open/high 为 0; close 可能被填充为前收盘价, 不能用全零判断)
     df = filter_halt_days(df)

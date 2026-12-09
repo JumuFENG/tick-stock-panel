@@ -7,6 +7,27 @@ import polars as pl
 from .frame import filter_halt_days
 
 DAILY_COLS = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
+
+# 上游对 close/high/low 分别取整时, 收在当日极值会差一个最小价位 (实测 0.01)。
+_OHLC_ROUNDING_TOL = 1e-2 + 1e-9
+
+
+def normalize_ohlc_rounding(df: pl.DataFrame) -> pl.DataFrame:
+    """把 one-tick 级别的 OHLC 取整矛盾改回合理值；更大的矛盾留给日K校验。"""
+    if df.is_empty() or not {"open", "high", "low", "close"}.issubset(df.columns):
+        return df
+    high_floor = pl.max_horizontal("open", "close", "low")
+    df = df.with_columns(
+        pl.when((pl.col("high") < high_floor)
+                & ((high_floor - pl.col("high")) <= _OHLC_ROUNDING_TOL))
+        .then(high_floor).otherwise(pl.col("high")).alias("high")
+    )
+    low_ceil = pl.min_horizontal("open", "close", "high")
+    return df.with_columns(
+        pl.when((pl.col("low") > low_ceil) & ((pl.col("low") - low_ceil) <= _OHLC_ROUNDING_TOL))
+        .then(low_ceil).otherwise(pl.col("low")).alias("low")
+    )
+
 ADJ_FACTOR_COLS = ["symbol", "trade_date", "ex_factor"]
 INSTRUMENT_COLS = ["symbol", "name", "code", "exchange", "asset_type", "source"]
 
@@ -57,6 +78,7 @@ def normalize_daily(
     for col in ("open", "high", "low", "close", "volume", "amount"):
         if col in df.columns:
             df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
+    df = normalize_ohlc_rounding(df)
     df = filter_halt_days(df)
     keep = [c for c in DAILY_COLS if c in df.columns]
     return df.select(keep) if keep else pl.DataFrame()
