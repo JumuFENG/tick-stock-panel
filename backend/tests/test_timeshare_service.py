@@ -33,6 +33,14 @@ class _FakeRepo:
         return lf.collect().sort(["symbol", "datetime"])
 
 
+def test_fetch_skips_upstream_on_non_trading_day():
+    """休市日上游只回已定版的最近交易日, 不打 pylone tlines。"""
+    with patch.object(timeshare, "resolve_provider") as resolve, \
+            patch("app.services.trading_day.is_trading_day", return_value=False):
+        assert timeshare._fetch(["600519.SH"], "stock").is_empty()
+    resolve.assert_not_called()
+
+
 @pytest.fixture
 def repo(tmp_path):
     return _FakeRepo(tmp_path)

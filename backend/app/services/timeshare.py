@@ -127,6 +127,9 @@ def _complete_symbols(df: pl.DataFrame, day: date) -> set[str]:
 
 def _fetch(symbols: list[str], asset_type: str) -> pl.DataFrame:
     """按当前分时源拉取最近交易日分时 (不做本地/缓存判断), 失败返回空。"""
+    # 非交易日上游只回最近交易日、且早已定版, 重复拉取纯浪费 (周末 tlines 还常超时)
+    if trading_day.is_trading_day() is False:
+        return pl.DataFrame()
     provider, reason = resolve_provider()
     if provider is None:
         if reason:
