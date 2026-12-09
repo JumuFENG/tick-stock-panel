@@ -1,0 +1,298 @@
+"""PyloneProvider 契约测试。
+
+不依赖真实网络: 用假客户端返回 pylone 的位置数组/快照字典, 验证批量分片、
+符号映射、列序 (date, open, close, high, low, ...)、成交量口径(pylone 设计上
+统一存股数 → 手 ÷100, 不按资产类型分支)、窗口过滤、实时/五档字段映射与可用性探测。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from app.market_time import CN_TZ
+from app.plugins.pylone import provider as pp
+from app.plugins.pylone.client import PyloneError
+from app.plugins.pylone.provider import PyloneProvider
+
+
+class _FakeClient:
+    def __init__(
+        self,
+        bars: dict[str, list[list]] | None = None,
+        kinds: dict[str, str] | None = None,
+        quotes: dict[str, dict] | None = None,
+        quit_codes: set[str] | None = None,
+        error: Exception | None = None,
+    ):
+        self.bars = bars or {}
+        self.kinds = kinds or {}
+        self.quote_rows = quotes or {}
+        self.quit_codes = quit_codes or set()
+        self.error = error
+        self.calls: list[tuple[list[str], str | None, int | None]] = []
+
+    def stock_info(self) -> list[dict]:
+        return [
+            {
+                "code": code,
+                "name": code,
+                "typekind": kind,
+                "quit_date": "2020-01-01" if code in self.quit_codes else None,
+            }
+            for code, kind in self.kinds.items()
+        ]
+
+    def klines(
+        self,
+        codes: list[str],
+        kltype: int = 101,
+        start: str | None = None,
+        length: int | None = None,
+    ) -> dict[str, list[list]]:
+        self.calls.append((list(codes), start, length))
+        if self.error:
+            raise self.error
+        return {c: self.bars[c] for c in codes if c in self.bars}
+
+    def quotes(self, codes: list[str]) -> dict[str, dict]:
+        self.calls.append((list(codes), None, None))
+        if self.error:
+            raise self.error
+        return {c: self.quote_rows[c] for c in codes if c in self.quote_rows}
+
+
+def _provider(client: _FakeClient) -> PyloneProvider:
+    provider = PyloneProvider()
+    provider._get_client = lambda: client  # type: ignore[method-assign]
+    return provider
+
+
+def test_symbol_mapping():
+    assert pp._pylone_code("600519.SH") == "sh600519"
+    assert pp._pylone_code("000001.SZ") == "sz000001"
+    assert pp._pylone_code("920000.BJ") == "bj920000"
+    assert pp._pylone_code("600519") == "600519"
+    assert pp._panel_symbol("sh600519") == "600519.SH"
+    assert pp._panel_symbol("000001") is None
+
+
+def test_daily_column_order_units_and_window():
+    bars = {
+        "sh600519": [
+            ["2026-09-30", 1.0, 1.0, 1.0, 1.0, 100, 1.0],  # 窗口外, 应被过滤
+            ["2026-10-30", 10.0, 10.5, 11.0, 9.5, 1_234_500, 1.0e7],
+        ],
+        "sh510300": [["2026-10-30", 4.0, 4.1, 4.2, 3.9, 2_000_000, 8.0e6]],
+    }
+    client = _FakeClient(bars, {"sh600519": "ABStock", "sh510300": "ETF"})
+    provider = _provider(client)
+    frames = list(provider.iter_daily(
+        ["600519.SH", "510300.SH"], datetime(2026, 10, 1), datetime(2026, 10, 31)
+    ))
+    df = frames[0]
+
+    # 两个标的走同一批量请求, 而不是逐标的请求
+    assert client.calls == [(["sh600519", "sh510300"], "2026-10-01", None)]
+    assert df.columns == ["symbol", "date", "open", "high", "low", "close", "volume", "amount"]
+    stock = df.filter(df["symbol"] == "600519.SH").row(0, named=True)
+    # 列序: date, open, close, high, low → open/high/low/close 不能按位置顺读
+    assert (stock["open"], stock["high"], stock["low"], stock["close"]) == (10.0, 11.0, 9.5, 10.5)
+    assert stock["volume"] == 12_345  # 股 → 手 (股票/ETF 同一口径)
+    assert stock["amount"] == 1.0e7
+    etf = df.filter(df["symbol"] == "510300.SH").row(0, named=True)
+    assert etf["volume"] == 20_000  # 股 → 手
+    assert df.height == 2
+
+
+def test_daily_splits_into_batches():
+    codes = [f"{600000 + i}.SH" for i in range(101)]
+    bars = {f"sh{600000 + i}": [["2026-10-30", 1.0, 1.0, 1.0, 1.0, 10_000, 1.0]] for i in range(101)}
+    client = _FakeClient(bars, {code: "ABStock" for code in bars})
+    df = _provider(client).get_daily(codes, datetime(2026, 10, 1), datetime(2026, 10, 31))
+    assert [len(call[0]) for call in client.calls] == [100, 1]
+    assert df.height == 101
+
+
+def test_daily_volume_is_shares_to_hand_for_unknown_symbol():
+    client = _FakeClient({"sh600001": [["2026-10-30", 1.0, 1.0, 1.0, 1.0, 10_000, 1.0]]}, {})
+    df = _provider(client).get_daily(["600001.SH"], datetime(2026, 10, 1), datetime(2026, 10, 31))
+    assert df["volume"].to_list() == [100]
+
+
+def test_fetch_failure_is_soft():
+    client = _FakeClient(error=PyloneError("boom"))
+    df = _provider(client).get_daily(["600519.SH"], datetime(2026, 10, 1), datetime(2026, 10, 31))
+    assert df.is_empty()
+
+
+def _minute_bar(stamp: str, **prices) -> list:
+    """pylone 1m 位置数组: [time, open, close, high, low, volume(股), amount(元)]。"""
+    o = prices.get("open", 10.0)
+    c = prices.get("close", 10.1)
+    return [stamp, o, c, prices.get("high", 10.2), prices.get("low", 9.9), 123_400, 1.0e6]
+
+
+def test_minute_column_order_units_window_and_batching():
+    bars = {
+        "sh600519": [
+            _minute_bar("2026-10-30 15:00"),  # 窗口外, 应被过滤
+            _minute_bar("2026-11-02 09:31", open=10.0, close=10.5, high=10.8, low=9.8),
+            _minute_bar("2026-11-02 09:32", open=10.5, close=10.4, high=10.6, low=10.3),
+        ],
+        "sz000001": [_minute_bar("2026-11-02 09:31")],
+    }
+    symbols = ["600519.SH", "000001.SZ"] + [f"{600000 + i}.SH" for i in range(99)]
+    client = _FakeClient(bars, {})
+    provider = _provider(client)
+    done: list[tuple[int, int]] = []
+    df = provider.get_minute(
+        symbols, datetime(2026, 11, 2), datetime(2026, 11, 2, 15), on_chunk_done=lambda c, t: done.append((c, t)),
+    )
+
+    # 批量分片: 101 只 → 100 + 1, 一次 1m 请求带尾部根数
+    assert [len(call[0]) for call in client.calls] == [100, 1]
+    assert client.calls[0][2] == pp._MINUTE_LENGTH
+    assert done == [(1, 2), (2, 2)]
+    assert df.columns == ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"]
+    assert df.height == 3  # 窗口外的 10-30 被过滤
+
+    stock = df.filter(df["symbol"] == "600519.SH").sort("datetime").row(0, named=True)
+    # 列序: time, open, close, high, low → 不能按位置顺读 OHLC
+    assert (stock["open"], stock["high"], stock["low"], stock["close"]) == (10.0, 10.8, 9.8, 10.5)
+    assert stock["volume"] == 1234  # 股 → 手
+    assert stock["amount"] == 1.0e6
+    assert stock["datetime"] == datetime(2026, 11, 2, 9, 31)
+    assert df.filter(df["symbol"] == "000001.SZ").height == 1
+
+
+def test_minute_rejects_other_freq_and_soft_fails():
+    client = _FakeClient({"sh600519": [_minute_bar("2026-11-02 09:31")]}, {})
+    provider = _provider(client)
+    done: list[tuple[int, int]] = []
+    df = provider.get_minute(
+        ["600519.SH"], None, None, freq="5m", on_chunk_done=lambda c, t: done.append((c, t)),
+    )
+    assert df.is_empty() and df.columns == list(pp._MINUTE_SCHEMA)
+    assert client.calls == [] and done == [(0, 0)]
+
+    broken = _provider(_FakeClient(error=PyloneError("boom")))
+    assert broken.get_minute(["600519.SH"], None, None).is_empty()
+
+
+def _quote_row(**overrides) -> dict:
+    row = {
+        "name": "贵州茅台",
+        "price": 1392.05,
+        "lclose": 1354.0,
+        "open": 1363.0,
+        "high": 1393.37,
+        "low": 1352.98,
+        "volume": 5_992_700,  # 股
+        "amount": 8.257_38e9,
+        "change": 0.0281,
+        "change_px": 38.05,
+        "turnover": 0.0048,
+        "amplitude": 0.0298,
+        "date": "2026-10-30",
+        "time": "15:00:00",
+    }
+    row.update(overrides)
+    return row
+
+
+def test_realtime_maps_units_and_excludes_indices_and_delisted():
+    client = _FakeClient(
+        kinds={"sh600519": "ABStock", "sh510300": "ETF", "sh000001": "Index", "sh600000": "ABStock"},
+        quit_codes={"sh600000"},
+        quotes={
+            "sh600519": _quote_row(),
+            "sh510300": _quote_row(price=4.065, volume=2_113_001_400),
+            "sh000001": _quote_row(price=3900.0),
+            "sh600000": _quote_row(),
+        },
+    )
+    records = _provider(client).get_realtime()
+
+    assert client.calls == [(["sh600519", "sh510300"], None, None)]
+    by_symbol = {r["symbol"]: r for r in records}
+    assert set(by_symbol) == {"600519.SH", "510300.SH"}
+    stock = by_symbol["600519.SH"]
+    assert stock["last_price"] == 1392.05
+    assert stock["prev_close"] == 1354.0
+    assert stock["volume"] == 59_927  # 股 → 手
+    assert (stock["change_pct"], stock["turnover_rate"], stock["amplitude"]) == (0.0281, 0.0048, 0.0298)
+    assert stock["timestamp"] == int(datetime(2026, 10, 30, 15, 0, tzinfo=CN_TZ).timestamp() * 1000)
+    assert by_symbol["510300.SH"]["volume"] == 21_130_014
+
+
+def test_realtime_indices_passthrough_volume_and_keep_cache_on_error():
+    client = _FakeClient(
+        kinds={"sh000001": "Index"},
+        quotes={"sh000001": _quote_row(price=3900.0, volume=49_797_394_000)},
+    )
+    records = _provider(client).get_realtime_indices(["000001.SH", "399001.SZ"])
+    assert [r["symbol"] for r in records] == ["000001.SH"]
+    assert records[0]["volume"] == 49_797_394_000  # 指数无手口径, 透传
+    assert records[0]["timestamp"] == int(datetime(2026, 10, 30, 15, 0, tzinfo=CN_TZ).timestamp() * 1000)
+
+    broken = _provider(_FakeClient(error=PyloneError("boom")))
+    assert broken.get_realtime_indices(["000001.SH"]) is None
+
+
+def test_depth_units_and_empty_depth_skipped():
+    depth_row = _quote_row(**{f"bid{i}": 1392.0 - i * 0.1 for i in range(1, 6)})
+    depth_row.update({f"bid{i}_volume": 10_000 * i for i in range(1, 6)})
+    depth_row.update({f"ask{i}": 1392.1 + i * 0.1 for i in range(1, 6)})
+    depth_row.update({f"ask{i}_volume": 20_000 * i for i in range(1, 6)})
+    client = _FakeClient(
+        kinds={"sh600519": "ABStock", "sh600000": "ABStock"},
+        quotes={"sh600519": depth_row, "sh600000": _quote_row()},
+    )
+    out = _provider(client).get_depth_batch(["600519.SH", "600000.SH"])
+
+    assert set(out) == {"600519.SH"}  # 全零盘口(停牌/指数)不返回
+    entry = out["600519.SH"]
+    assert entry["bid_prices"][0] == 1391.9
+    assert entry["bid_volumes"] == [100, 200, 300, 400, 500]  # 股 → 手
+    assert entry["ask_volumes"] == [200, 400, 600, 800, 1000]
+    assert entry["timestamp"] == int(datetime(2026, 10, 30, 15, 0, tzinfo=CN_TZ).timestamp() * 1000)
+
+
+def test_test_dataset_previews():
+    depth_row = _quote_row()
+    depth_row.update({f"bid{i}": 1392.0 for i in range(1, 6)})
+    depth_row.update({f"bid{i}_volume": 10_000 for i in range(1, 6)})
+    depth_row.update({f"ask{i}": 1392.1 for i in range(1, 6)})
+    depth_row.update({f"ask{i}_volume": 20_000 for i in range(1, 6)})
+    client = _FakeClient(
+        bars={"sh600519": [["2026-10-30", 10.0, 10.5, 11.0, 9.5, 1_234_500, 1.0e7]]},
+        kinds={"sh600519": "ABStock"},
+        quotes={"sh600519": depth_row},
+    )
+    provider = _provider(client)
+
+    daily = provider.test_dataset("daily", ["600519.SH"])
+    assert daily["rows"] == 1
+    assert daily["preview"][0]["date"] == "2026-10-30"
+
+    depth = provider.test_dataset("depth5", ["600519.SH"])
+    assert depth["rows"] == 1
+    assert depth["preview"][0]["symbol"] == "600519.SH"
+    assert depth["preview"][0]["ask_volumes"] == [200] * 5
+
+
+def test_availability_reports_unreachable(monkeypatch):
+    class _Broken:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def trading_dates(self, length: int = 1):
+            raise PyloneError("connection refused")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pp, "PyloneClient", _Broken)
+    ok, reason = pp.availability()
+    assert ok is False
+    assert "pylone" in reason

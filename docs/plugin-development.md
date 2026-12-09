@@ -392,6 +392,11 @@ uv run --extra dev python -m ruff check app/plugins/<your_plugin>/ tests/test_<y
   - `client.py` — httpx 客户端(X-api-key 认证 + 统一信封解包 + 分页 + 页间隔限频 + 单只/批量日K + dump 预签名下载, S3 下载不带 Key 头)
   - `provider.py` — Provider 实现(实测/文档双字段名映射、百分数→小数制、volume 股→手、上海零点戳 +8h 时区、dump 按 release 版本缓存、软失败、Key 探测)
   - `tests/test_fuyao_provider.py`、`tests/test_fuyao_historical_batch.py` — Provider 与批量历史契约测试, 是新插件的测试范本
+- **`backend/app/plugins/pylone/`** — 本地 pylone FastAPI 行情服务(runtime: none, 纯 HTTP 零依赖, 地址 `PYLONE_BASE_URL`, 默认 `http://localhost:5188`)
+  - 提供 `daily`(原始价日K, 覆盖股票/ETF/指数, 全历史)、`realtime`(全市场快照, 含买卖五档)、`depth5`(同一快照的五档量 → 手); klines/quotes 都支持 code 逗号批量, 服务端单请求上限 100 只(实测 800 只只返回 100 只), provider 自动分片; 日K响应是 `{code: [[date, open, close, high, low, volume, amount, ...]]}` 位置数组, volume 设计上统一存股数 → 手 ÷100(股票/ETF/LOF 同一口径), 快照/五档量同为股 → 手; 快照 change/turnover/amplitude 已是小数制直接透传; 上游已知缺陷: 2025-12-24 起的股票日K、sh688588 与少量 2005 年前历史被存成股数×100, 插件不做补偿, 需在 pylone 侧修复; 无分钟/除权因子, 这些数据集回退 TickFlow
+  - `client.py` — httpx 客户端(无认证, 批量 klines/quotes, `start` 起点过滤)
+  - `provider.py` — Provider 实现(符号 `600519.SH` ↔ `sh600519`、按 allstockinfo 的 typekind 建实时标的池、日K volume 统一股→手、批间软失败、`iter_daily` 流式)
+  - `tests/test_pylone_provider.py` — 契约测试(符号映射/批量分片/列序/成交量口径/实时与五档映射/窗口过滤/可用性探测)
 - **`backend/app/plugins/tdxquant/`** — 通达信量化数据服务(runtime: python; `tdxaidata` 已是后端默认依赖, ctypes 包装的私有 TCP 协议, wheel 自带跨平台原生库)
   - 提供 `realtime`(五市场全 A 股票池枚举 + 600 只/批快照, 批间失败隔离)、`depth5`(快照自带买卖五档数组, 手口径透传)、`daily`(count 模式单标的拉取, 原始价, volume 股→手, amount 万元→元, `iter_daily` 逐标的流式)、`adj_factor`(事件接口每10股口径 ÷10 转每股 + 本地K线一次配价, 交易所公式推导单事件比值, 涨跌停自检)、`minute`(1m count 模式单标的, 240 根/日, 深度约 40 交易日, datetime=Date+Time 拼北京墙钟 naive, 与日K同口径 股→手/万元→元)、`full_minute`(修复轮 `get_intraday_batch` 当日窗口 + 稳态增量 `get_intraday_latest` 每股最新 N 根; 无批量端点, 全市场一轮 10 分钟量级); 指数快照直接支持(上证指数走 TDX 999999.SH 别名, `get_realtime_indices` 映射); 快照无名称列由维表关联; 未声明 financial → 回退 TickFlow; 清单通过 `billing: points` 标记积分计费，并通过 `register_url` 提供注册入口
   - `client.py` — 原生层封装(lib 私有物化 + token 注入双 ini + `TDX_AI_DATA_LIB` 指向、空闲首连 "Invalid server response" 重试包装、股票池 12h 缓存)

@@ -261,7 +261,7 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
     () => INTRADAY_DAY_OPTIONS.filter(d => minuteHistoryDays == null || d <= minuteHistoryDays),
     [minuteHistoryDays],
   )
-  const defaultIntradayDays = minuteHistoryDays != null && minuteHistoryDays < 20 ? 5 : 20
+  const defaultIntradayDays = dayOptions[dayOptions.length - 1] ?? 20
   const effectiveIntradayDays = intradayDays ?? defaultIntradayDays
   useEffect(() => {
     if (!dayOptions.includes(effectiveIntradayDays)) {
