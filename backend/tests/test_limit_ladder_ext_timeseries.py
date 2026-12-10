@@ -112,6 +112,7 @@ def test_timeseries_ext_column_does_not_duplicate_ladder_rows(tmp_path, _stub_en
         as_of=_AS_OF,
         direction="up",
         ext_columns="concept_ts.concept",
+        gap=0,
     )
 
     tiers = payload["tiers"]
@@ -144,6 +145,7 @@ def test_snapshot_ext_column_still_joins(tmp_path, _stub_enriched):
         as_of=_AS_OF,
         direction="up",
         ext_columns="concept_snap.concept",
+        gap=0,
     )
 
     stocks = payload["tiers"][0]["stocks"]

@@ -154,6 +154,8 @@ def test_depth_boot_check_does_not_overwrite_previous_day_on_weekend_or_premarke
         get_enriched_latest=lambda: (enriched_df, friday),
     ))
     monkeypatch.setattr(svc, "_has_capability", lambda: True)
+    # 真假板修正开关独立于「周末不覆写」: 这里只验证后者, 显式打开前者
+    monkeypatch.setattr(svc, "_correction_enabled", lambda: True)
     monkeypatch.setattr(depth_mod, "cn_today", lambda: saturday)
     monkeypatch.setattr(depth_mod, "cn_now", lambda: datetime(2026, 11, 28, 10, 0, tzinfo=CN_TZ))
 
@@ -173,6 +175,7 @@ def test_depth_boot_check_does_not_overwrite_previous_day_on_weekend_or_premarke
         get_enriched_latest=lambda: (enriched_df, friday),
     ))
     monkeypatch.setattr(svc2, "_has_capability", lambda: True)
+    monkeypatch.setattr(svc2, "_correction_enabled", lambda: True)
     monkeypatch.setattr(svc2, "finalize", lambda: finalized.__setitem__("called", True))
     svc2.boot_check()
     assert finalized["called"] is False
