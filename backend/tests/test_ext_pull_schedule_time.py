@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -261,6 +262,18 @@ def test_is_scheduled_day_trading_only_skips_weekend():
     assert ext_pull._is_scheduled_day(datetime(2026, 3, 7, tzinfo=CN_TZ), pull) is False  # 周六
     assert ext_pull._is_scheduled_day(datetime(2026, 3, 8, tzinfo=CN_TZ), pull) is False  # 周日
     assert ext_pull._is_scheduled_day(datetime(2026, 3, 9, tzinfo=CN_TZ), pull) is True   # 周一
+
+
+def test_is_scheduled_day_trading_only_uses_calendar_verdict():
+    """接上交易日历: 确定休市的工作日跳过; 未知回退周几近似。"""
+    pull = PullConfig(url="https://x", schedule_trading_only=True)
+    wed = datetime(2026, 3, 4, tzinfo=CN_TZ)  # 周三
+    with patch("app.services.trading_day.cached_verdict", return_value=False):
+        assert ext_pull._is_scheduled_day(wed, pull) is False  # 工作日节假日
+    with patch("app.services.trading_day.cached_verdict", return_value=True):
+        assert ext_pull._is_scheduled_day(wed, pull) is True
+    with patch("app.services.trading_day.cached_verdict", return_value=None):
+        assert ext_pull._is_scheduled_day(wed, pull) is True
 
 
 def test_next_scheduled_target_advances_to_plan_day():

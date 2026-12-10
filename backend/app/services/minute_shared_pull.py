@@ -19,7 +19,12 @@ _sync_work = SharedWork("minute.sync", max_pending=32, max_entries=128)
 def sync_history(repo, capset, symbol: str, asset_type: str, days: int, *, on_updated=None) -> int:
     """跨窗口复用单标的历史补齐，执行体遵守共享容量和流式落盘契约。"""
     from app.market_time import cn_today
+    from app.services import trading_day
     from app.services.heavy_job_limiter import shared_heavy_job_limiter
+
+    # 非交易日无新分钟K, 上游只会回最近交易日已定版的数据
+    if trading_day.is_trading_day() is False:
+        return 0
 
     source = kline_sync.minute_source_stamp()
     key = (str(repo.store.data_dir.resolve()), capset, asset_type, symbol, days, cn_today(),

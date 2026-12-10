@@ -104,6 +104,7 @@ def _concept_preset() -> ExtConfig:
             timeout_seconds=int(_FUYAO_TIMEOUT_S),
             schedule_minutes=1440,
             schedule_time=_FACTORY_SCHEDULE_TIME,
+            schedule_trading_only=True,
             enabled=True,
             fanout={
                 "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
@@ -152,6 +153,7 @@ def _industry_preset() -> ExtConfig:
             timeout_seconds=int(_FUYAO_TIMEOUT_S),
             schedule_minutes=1440,
             schedule_time=_FACTORY_SCHEDULE_TIME,
+            schedule_trading_only=True,
             enabled=True,
             fanout={
                 "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
@@ -236,6 +238,13 @@ def _is_current_factory_interval_pull(config_id: str, pull: PullConfig | None) -
     return pull.schedule_minutes == 1440 and not pull.schedule_seconds
 
 
+def _is_current_factory_daily_pull(config_id: str, pull: PullConfig | None) -> bool:
+    """当前出厂配方的固定时刻形态 → 同步新增的出厂调度约束 (仅交易日拉取)。"""
+    if not pull or not pull.fanout or pull.schedule_time != _FACTORY_SCHEDULE_TIME:
+        return False
+    return (pull.url or "").strip() == _CURRENT_FACTORY_PULL_URLS.get(config_id)
+
+
 async def ensure_builtin_presets(data_dir: Path) -> None:
     """启动时: 首次安装创建预设配置, 并把历代出厂空壳/旧配方补齐为当前配方。
 
@@ -276,6 +285,10 @@ async def ensure_builtin_presets(data_dir: Path) -> None:
                 # 只加固定时刻, 保留 last_run / fanout / 用户其它字段:
                 # last_run 是当天去重依据, 丢了会导致重启又被重拉一次。
                 existing.pull.schedule_time = _FACTORY_SCHEDULE_TIME
+                changed = True
+            if _is_current_factory_daily_pull(config.id, existing.pull) and \
+                    not existing.pull.schedule_trading_only:
+                existing.pull.schedule_trading_only = True
                 changed = True
 
             if changed:

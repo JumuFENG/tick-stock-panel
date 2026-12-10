@@ -40,6 +40,19 @@ def test_overlapping_symbol_batches_share_pull_and_persistence(tmp_path, monkeyp
     assert len(calls) == 3
 
 
+def test_sync_history_skips_upstream_on_non_trading_day(tmp_path, monkeypatch):
+    """休市日单股补齐不打上游 (pylone 只回最近交易日已定版数据)。"""
+    from app.services import trading_day
+
+    calls = []
+    monkeypatch.setattr(trading_day, "is_trading_day", lambda *a, **k: False)
+    monkeypatch.setattr(service.kline_sync, "sync_and_persist_minute",
+                        lambda *a, **k: calls.append(1) or 0)
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    assert service.sync_history(repo, object(), "600519.SH", "stock", 5) == 0
+    assert calls == []
+
+
 def test_empty_results_have_short_cooldown_and_do_not_invent_rows(tmp_path, monkeypatch):
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), _write_lock=threading.Lock())
     calls = []

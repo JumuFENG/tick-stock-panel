@@ -34,6 +34,7 @@ def test_same_minute_sync_executes_once_and_notifies_both_windows(tmp_path, monk
         return 2
 
     monkeypatch.setattr(kline, "_minute_allowed", lambda _: True)
+    monkeypatch.setattr("app.services.trading_day.is_trading_day", lambda: True)
     monkeypatch.setattr(kline_sync, "sync_and_persist_minute", sync)
     monkeypatch.setattr("app.jobs.daily_pipeline._refresh_single_view", lambda *a: None)
 

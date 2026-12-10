@@ -866,8 +866,8 @@ def _is_scheduled_day(now: datetime, pull: PullConfig) -> bool:
 
     weekly: schedule_day 1=周一..7=周日, 越界 (手改 config.json) 视为 1;
     monthly: schedule_day 1..31, 短月无该日则当月自然不命中 (该月跳过);
-    trading_only: 跳过周六日 — 法定节假日无法离线判定, 仍会按期尝试,
-    拉取幂等且失败仅记 last_status, 不影响后续调度。
+    trading_only: 跳过周六日, 并采纳交易日历探针「确定休市」的结论多跳工作日
+    节假日。探针未知 (None) 时维持周几近似。
     """
     period = pull.schedule_period or "daily"
     if period == "weekly":
@@ -878,7 +878,12 @@ def _is_scheduled_day(now: datetime, pull: PullConfig) -> bool:
         day = pull.schedule_day if 1 <= (pull.schedule_day or 1) <= 31 else 1
         if now.day != day:
             return False
-    return not (pull.schedule_trading_only and now.isoweekday() > 5)
+    if not pull.schedule_trading_only:
+        return True
+    from app.services import trading_day
+    if trading_day.cached_verdict(now) is False:
+        return False
+    return now.isoweekday() <= 5
 
 
 def _next_scheduled_target(now: datetime, hhmm: str, pull: PullConfig) -> datetime:

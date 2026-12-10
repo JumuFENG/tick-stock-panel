@@ -37,6 +37,7 @@ def test_builtin_presets_ship_with_complete_pull() -> None:
         assert pull.schedule_time == _FACTORY_SCHEDULE_TIME, (
             f"{preset.id} 未设为每天固定时刻拉取 (间隔制会每次重启重拉成分股)"
         )
+        assert pull.schedule_trading_only is True, f"{preset.id} 未设仅交易日拉取 (周末无新分类)"
         assert pull.auth and pull.auth.get("type") == "header", f"{preset.id} 缺少鉴权配置"
         # 凭据复用 fuyao 行情插件, 用户只需在一处填 Key
         assert pull.auth.get("key_ref") == "fuyao_api_key", f"{preset.id} 未复用 fuyao 凭据"
@@ -211,6 +212,23 @@ def test_ensure_builtin_presets_migrates_factory_interval_to_daily(tmp_path: Pat
         assert refreshed.pull.schedule_time == _FACTORY_SCHEDULE_TIME
         assert refreshed.pull.last_run == "2026-03-02T01:31:00+00:00", "迁移丢失 last_run"
         assert refreshed.pull.fanout, "迁移丢失 fanout"
+
+
+def test_ensure_builtin_presets_enables_trading_only_for_factory_pulls(tmp_path: Path) -> None:
+    """老出厂配置 (默认非交易日也拉) 启动时迁移为仅交易日。"""
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    store = ExtConfigStore(tmp_path)
+    for cid in _PRESET_IDS:
+        config = store.get(cid)
+        assert config is not None and config.pull is not None
+        config.pull.schedule_trading_only = False  # 模拟老配置
+        store.upsert(config)
+
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    for cid in _PRESET_IDS:
+        refreshed = ExtConfigStore(tmp_path).get(cid)
+        assert refreshed is not None and refreshed.pull is not None
+        assert refreshed.pull.schedule_trading_only is True
 
 
 def test_ensure_builtin_presets_keeps_custom_schedule(tmp_path: Path) -> None:
