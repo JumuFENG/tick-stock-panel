@@ -6,7 +6,7 @@
  */
 import type { CSSProperties } from 'react'
 import type { ReactNode } from 'react'
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { BarChart3, BellRing, Flame, Gauge, Layers, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
@@ -25,6 +25,7 @@ import {
 } from './widgets'
 import type { DashboardItem, WidgetType } from './layout'
 import { GRID_MARGIN, GRID_ROW_HEIGHT } from './layout'
+import { emptyStickyEastmoney, nextStickyEastmoney } from './sticky'
 import { ExternalLinkWidget } from './ExternalLinkWidget'
 import { StockTimelineWidget } from './StockTimelineWidget'
 
@@ -126,20 +127,22 @@ function LadderMetric({ to, label, className, children }: {
   )
 }
 
-/** 指数分时 — 数据走 /api/index/minute(实时接口, 后端仅当日有效), 昨收取自看板指数行情 */
+/** 指数分时 — 数据走 /api/index/minute(实时接口, 后端仅当日有效), 昨收优先用端点自带 */
 function IndexIntradayWidget({ ctx, height }: { ctx: WidgetCtx; height: number }) {
   const [symbol, setSymbol] = useState(
     () => localStorage.getItem(INTRADAY_LS_KEY) ?? CORE_INDEXES[0].symbol,
   )
-  const day = ctx.data.as_of?.slice(0, 10) ?? ''
-  const prevClose = ctx.data.indices.find(i => i.symbol === symbol)?.prev_close ?? undefined
   const minute = useQuery({
-    queryKey: QK.indexMinute(symbol, day),
+    queryKey: QK.indexMinute(symbol),
     queryFn: () => api.indexMinute(symbol),
     refetchInterval: 60_000,
     staleTime: 55_000,
   })
   const rows = minute.data?.rows ?? []
+  // 昨收线: 优先用端点自带的昨收 (与所画数据同期, 与总览的 as_of 无关);
+  // 旧后端不返回该字段时回落看板指数行情。
+  const prevClose = minute.data?.prev_close
+    ?? ctx.data.indices.find(i => i.symbol === symbol)?.prev_close ?? undefined
   const onSymbolChange = (value: string) => {
     setSymbol(value)
     localStorage.setItem(INTRADAY_LS_KEY, value)
@@ -173,55 +176,43 @@ function IndexIntradayWidget({ ctx, height }: { ctx: WidgetCtx; height: number }
   )
 }
 
-/** 成交额卡片副行: 均额 + 较昨日同一时刻的增量 (昨日同时刻没采到就不显示第二行) */
+/** 成交额旁的昨同刻增量: 只占一个内联 span, 说明文字放 title (昨日同时刻没采到就不显示) */
 function AmountDelta({ amount }: { amount: OverviewMarket['amount'] }) {
   const prev = amount.prev_same_time
   if (prev == null || prev <= 0) return null
   const delta = amount.total - prev
-  const pct = (delta / prev) * 100
+  const text = `${delta >= 0 ? '放量' : '缩量'}${fmtBigNum(Math.abs(delta))}`
   return (
-    <span className={delta >= 0 ? 'ml-1 text-[10px] font-normal text-bull' : 'ml-1 text-[10px] font-normal text-bear'}>
-      {delta >= 0 ? '+' : '-'}{fmtBigNum(Math.abs(delta))} ({pct >= 0 ? '+' : ''}{pct.toFixed(1)}%)
+    <span title={text} className={`ml-1 text-[10px] font-normal ${delta >= 0 ? 'text-bull' : 'text-bear'}`}>
+      {delta >= 0 ? '+' : '-'}{fmtBigNum(Math.abs(delta))}
     </span>
-  )
-}
-
-function AmountKpiSub({ amount }: { amount: OverviewMarket['amount'] }) {
-  const prev = amount.prev_same_time
-  if (prev == null || prev <= 0) return <>均额 {fmtBigNum(amount.avg)}</>
-  const delta = amount.total - prev
-  const pct = (delta / prev) * 100
-  return (
-    <>
-      均额 {fmtBigNum(amount.avg)}
-      <br />
-      <span className={delta >= 0 ? 'text-bull' : 'text-bear'}>
-        较昨同刻 {delta >= 0 ? '+' : '-'}{fmtBigNum(Math.abs(delta))} ({pct >= 0 ? '+' : ''}{pct.toFixed(1)}%)
-      </span>
-    </>
   )
 }
 
 /** 资金流 — 成交额(含东财预测值) + 主力净流入 (东财轮询快照; 无数据显示 --) */
 function FundFlowWidget({ ctx }: { ctx: WidgetCtx }) {
-  const { amount, main_net_inflow: net, amount_prediction: pred } = ctx.data
+  const { amount, main_net_inflow: net, amount_prediction: pred, as_of } = ctx.data
+  // 东财轮询偶发失败让后端字段短暂为 null; 同日沿用上次有效值, 不把已显示的读数打回 '--'。
+  const sticky = useRef(emptyStickyEastmoney)
+  sticky.current = nextStickyEastmoney(sticky.current, as_of, net, pred)
+  const shownNet = sticky.current.net
+  const shownPred = sticky.current.pred
   return (
     <div className="grid h-full grid-cols-2 gap-1">
       <KpiCell
         label="成交额"
-        value={<>
-          {fmtBigNum(amount.total)}
-          <AmountDelta amount={amount} />
-          <span title="东财预测全天成交额 (沪深京, 不落盘)" className="ml-1 whitespace-nowrap text-[10px] font-normal text-muted">
-            预测 {pred == null ? '--' : fmtBigNum(pred)}
+        value={<>{fmtBigNum(amount.total)}<AmountDelta amount={amount} /></>}
+        sub={<>
+          均额 {fmtBigNum(amount.avg)}
+          <span title="东财预测全天成交额 (沪深京, 不落盘)" className="ml-1 whitespace-nowrap">
+            预测 {shownPred == null ? '--' : fmtBigNum(shownPred)}
           </span>
         </>}
-        sub={`均额 ${fmtBigNum(amount.avg)}`}
       />
       <KpiCell
         label="主力净流入"
-        value={net == null ? '--' : <span className={priceColorClass(net)}>{net >= 0 ? '+' : '-'}{fmtBigNum(Math.abs(net))}</span>}
-        sub={net == null ? '暂无数据' : '沪深 · 东财'}
+        value={shownNet == null ? '--' : <span className={priceColorClass(shownNet)}>{shownNet >= 0 ? '+' : '-'}{fmtBigNum(Math.abs(shownNet))}</span>}
+        sub={shownNet == null ? '暂无数据' : '沪深 · 东财'}
       />
     </div>
   )
@@ -262,7 +253,6 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
           </span>
         ) : `梯队 ${data.limit.tiers.length}`}
       />
-      <KpiCell label="成交额" value={fmtBigNum(data.amount.total)} sub={<AmountKpiSub amount={data.amount} />} />
       <KpiCell label="换手 / 量比" value={`${fmtPrice(data.activity.avg_turnover, 1)}% / ${fmtPrice(data.activity.vol_ratio, 2)}`} sub={`高换手 ${data.activity.high_turnover} · 放量占比 ${fmtPrice(data.activity.high_vol_ratio, 1)}%`} tone="accent" />
     </div>
   )

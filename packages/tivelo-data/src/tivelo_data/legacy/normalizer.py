@@ -7,6 +7,8 @@ import polars as pl
 from .frame import filter_halt_days
 
 DAILY_COLS = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
+ADJ_FACTOR_COLS = ["symbol", "trade_date", "ex_factor"]
+INSTRUMENT_COLS = ["symbol", "name", "code", "exchange", "asset_type", "source"]
 
 # 上游对 close/high/low 分别取整时, 收在当日极值会差一个最小价位 (实测 0.01)。
 _OHLC_ROUNDING_TOL = 1e-2 + 1e-9
@@ -27,9 +29,6 @@ def normalize_ohlc_rounding(df: pl.DataFrame) -> pl.DataFrame:
         pl.when((pl.col("low") > low_ceil) & ((pl.col("low") - low_ceil) <= _OHLC_ROUNDING_TOL))
         .then(low_ceil).otherwise(pl.col("low")).alias("low")
     )
-
-ADJ_FACTOR_COLS = ["symbol", "trade_date", "ex_factor"]
-INSTRUMENT_COLS = ["symbol", "name", "code", "exchange", "asset_type", "source"]
 
 
 def to_polars(data) -> pl.DataFrame:

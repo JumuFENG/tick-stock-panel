@@ -3861,6 +3861,7 @@ export const api = {
       date: string | null
       rows: MinuteKlineRow[]
       source?: string
+      prev_close?: number | null
     }>(
       `/api/index/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}`,
     ),

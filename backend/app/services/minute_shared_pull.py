@@ -22,7 +22,7 @@ def sync_history(repo, capset, symbol: str, asset_type: str, days: int, *, on_up
     from app.services import trading_day
     from app.services.heavy_job_limiter import shared_heavy_job_limiter
 
-    # 非交易日无新分钟K, 上游只会回最近交易日已定版的数据
+    # 非交易日无新分钟K, 上游(如 pylone)只会回最近交易日且已定版的数据
     if trading_day.is_trading_day() is False:
         return 0
 

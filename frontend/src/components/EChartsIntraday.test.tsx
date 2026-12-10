@@ -77,7 +77,6 @@ it('shows daily OHLC by default, labels hovered minute, restores on exit and dat
   expect(host.textContent).not.toContain('11:20')
 })
 
-
 it('分时行缺成交量时 hover 显示 — 而不是崩溃', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -90,6 +89,7 @@ it('分时行缺成交量时 hover 显示 — 而不是崩溃', async () => {
   expect(host.textContent).toContain('09:30')
   expect(host.textContent).toContain('量—')
 })
+
 it('aggregates available minutes without inventing a missing opening price', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })

@@ -46,6 +46,7 @@ EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "GET /api/kline/minute",
     "GET /api/kline/minute-range",
     "POST /api/kline/timeshare",
+    "POST /api/kline/timeline-compare",
     "GET /api/overview/market",
     "DELETE /api/paper/account",
     "GET /api/paper/account",

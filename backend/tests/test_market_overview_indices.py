@@ -47,6 +47,14 @@ def test_missing_index_filled_from_daily():
     assert repo.params == [["899050.BJ", None, None]]
 
 
+def test_prev_close_passed_through_for_intraday_reference_line():
+    """看板「指数分时」用 out["prev_close"] 画昨收线: 装配时不能丢掉它。"""
+    cached = [{"symbol": s, "name": None, "last_price": 100.0, "prev_close": 99.0, "change_pct": 1.01}
+              for s in CORE_INDEX_SYMBOLS]
+    out = _index_quotes(_Repo([]), _QuoteService(cached))
+    assert [r["prev_close"] for r in out] == [99.0] * len(CORE_INDEX_SYMBOLS)
+
+
 def test_no_quotes_at_all_falls_back_for_every_index():
     repo = _Repo([])
     out = _index_quotes(repo, None)

@@ -436,8 +436,10 @@ def test_test_dataset_previews():
     depth_row.update({f"bid{i}_volume": 10_000 for i in range(1, 6)})
     depth_row.update({f"ask{i}": 1392.1 for i in range(1, 6)})
     depth_row.update({f"ask{i}_volume": 20_000 for i in range(1, 6)})
+    # 预览只拉最近 30 天, 用当天日期避免用例随时间过期
+    day = datetime.now().strftime("%Y-%m-%d")
     client = _FakeClient(
-        bars={"sh600519": [["2026-10-30", 10.0, 10.5, 11.0, 9.5, 1_234_500, 1.0e7]]},
+        bars={"sh600519": [[day, 10.0, 10.5, 11.0, 9.5, 1_234_500, 1.0e7]]},
         kinds={"sh600519": "ABStock"},
         quotes={"sh600519": depth_row},
     )
@@ -445,7 +447,7 @@ def test_test_dataset_previews():
 
     daily = provider.test_dataset("daily", ["600519.SH"])
     assert daily["rows"] == 1
-    assert daily["preview"][0]["date"] == "2026-10-30"
+    assert daily["preview"][0]["date"] == day
 
     depth = provider.test_dataset("depth5", ["600519.SH"])
     assert depth["rows"] == 1
